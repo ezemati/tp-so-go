@@ -1,2 +1,42 @@
 [tools]
 go = "latest"
+
+[tasks."build:consola"]
+description = "Build the Consola module"
+run = "go build -o bin/consola ./cmd/consola"
+
+[tasks."build:cpu"]
+description = "Build the CPU module"
+run = "go build -o bin/cpu ./cmd/cpu"
+
+[tasks."build:kernel"]
+description = "Build the Kernel module"
+run = "go build -o bin/kernel ./cmd/kernel"
+
+[tasks."build:memoria"]
+description = "Build the Memoria module"
+run = "go build -o bin/memoria ./cmd/memoria"
+
+[tasks.build]
+description = "Build all 4 modules"
+depends = ["build:*"]
+
+[tasks."run:consola"]
+description = "Run the Consola module"
+run = "go run ./cmd/consola"
+
+[tasks."run:cpu"]
+description = "Run the CPU module"
+run = "go run ./cmd/cpu"
+
+[tasks."run:kernel"]
+description = "Run the Kernel module"
+run = "go run ./cmd/kernel"
+
+[tasks."run:memoria"]
+description = "Run the Memoria module"
+run = "go run ./cmd/memoria"
+
+[tasks.run]
+description = "Run CPU, Kernel and Memoria (Consola is run separately)"
+depends = ["run:memoria", "run:cpu", "run:kernel"]

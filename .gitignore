@@ -1,0 +1,32 @@
+# Build output
+/bin/
+
+# Binaries and libraries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries and coverage
+*.test
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# Go workspace file
+go.work
+go.work.sum
+
+# Dependency directories (if vendoring is not committed)
+# vendor/
+
+# Environment files
+.env
+
+# Logs
+*.log
+
+# OS
+.DS_Store
