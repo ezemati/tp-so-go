@@ -40,3 +40,23 @@ run = "go run ./cmd/memoria"
 [tasks.run]
 description = "Run CPU, Kernel and Memoria (Consola is run separately)"
 depends = ["run:memoria", "run:cpu", "run:kernel"]
+
+[tasks."test:consola"]
+description = "Test the Consola module"
+run = "go test ./cmd/consola/... ./internal/consola/..."
+
+[tasks."test:cpu"]
+description = "Test the CPU module"
+run = "go test ./cmd/cpu/... ./internal/cpu/..."
+
+[tasks."test:kernel"]
+description = "Test the Kernel module"
+run = "go test ./cmd/kernel/... ./internal/kernel/..."
+
+[tasks."test:memoria"]
+description = "Test the Memoria module"
+run = "go test ./cmd/memoria/... ./internal/memoria/..."
+
+[tasks.test]
+description = "Test all packages"
+run = "go test ./..."
