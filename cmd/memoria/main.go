@@ -1,7 +1,16 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"log"
+
+	"github.com/ezemati/tp-so-go/internal/memoria"
+)
 
 func main() {
-	fmt.Println("Hello from Memoria")
+	settings, err := memoria.LoadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Memoria config: %+v\n", settings)
 }

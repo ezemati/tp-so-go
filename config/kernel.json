@@ -1,0 +1,10 @@
+{
+  "listen_addr": "127.0.0.1:8000",
+  "cpu_url": "http://127.0.0.1:8001",
+  "memoria_url": "http://127.0.0.1:8002",
+  "scheduling_algorithm": "FIFO",
+  "initial_estimate_ms": 10000,
+  "alpha": 0.5,
+  "multiprogramming_degree": 4,
+  "max_blocked_time_ms": 10000
+}

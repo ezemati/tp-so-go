@@ -1,7 +1,16 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"log"
+
+	"github.com/ezemati/tp-so-go/internal/cpu"
+)
 
 func main() {
-	fmt.Println("Hello from CPU")
+	settings, err := cpu.LoadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("CPU config: %+v\n", settings)
 }

@@ -1,0 +1,11 @@
+{
+  "listen_addr": "127.0.0.1:8002",
+  "memory_size_bytes": 4096,
+  "page_size_bytes": 64,
+  "entries_per_table": 4,
+  "memory_delay_ms": 1000,
+  "replacement_algorithm": "CLOCK-M",
+  "frames_per_process": 4,
+  "swap_delay_ms": 2000,
+  "swap_path": "./swap"
+}
