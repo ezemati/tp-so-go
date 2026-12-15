@@ -4,6 +4,7 @@ import "github.com/ezemati/tp-so-go/internal/config"
 
 type Config struct {
 	ListenAddr     string
+	KernelURL      string
 	MemoriaURL     string
 	TLBEntries     int
 	TLBReplacement string
@@ -17,6 +18,7 @@ func LoadConfig() (Config, error) {
 	}
 	cfg := Config{
 		ListenAddr:     settings["listen_addr"],
+		KernelURL:      settings["kernel_url"],
 		MemoriaURL:     settings["memoria_url"],
 		TLBReplacement: settings["tlb_replacement"],
 	}

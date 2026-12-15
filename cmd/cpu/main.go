@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"log"
 
 	"github.com/ezemati/tp-so-go/internal/cpu"
@@ -12,5 +12,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("CPU config: %+v\n", settings)
+	processor := cpu.New(context.Background(), settings)
+	log.Fatal(processor.ListenAndServe())
 }

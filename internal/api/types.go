@@ -33,11 +33,23 @@ type StopReason string
 
 const (
 	StopExit      StopReason = "EXIT"
+	StopError     StopReason = "ERROR"
 	StopIO        StopReason = "I/O"
 	StopPreempted StopReason = "PREEMPTED"
 )
 
+// Kernel assigns a fresh nonzero ID on every dispatch, including resumes.
+type DispatchRequest struct {
+	DispatchID uint64 `json:"dispatch_id"`
+	PCB        PCB    `json:"pcb"`
+}
+
+type InterruptRequest struct {
+	DispatchID uint64 `json:"dispatch_id"`
+}
+
 type DispatchResult struct {
-	PCB    PCB        `json:"pcb"`
-	Reason StopReason `json:"reason"`
+	DispatchID uint64     `json:"dispatch_id"`
+	PCB        PCB        `json:"pcb"`
+	Reason     StopReason `json:"reason"`
 }

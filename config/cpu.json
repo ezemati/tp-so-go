@@ -1,5 +1,6 @@
 {
   "listen_addr": "127.0.0.1:8001",
+  "kernel_url": "http://127.0.0.1:8000",
   "memoria_url": "http://127.0.0.1:8002",
   "tlb_entries": 4,
   "tlb_replacement": "LRU",

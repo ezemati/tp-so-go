@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"log"
 
 	"github.com/ezemati/tp-so-go/internal/kernel"
@@ -12,5 +12,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("Kernel config: %+v\n", settings)
+	k := kernel.New(context.Background(), settings)
+	log.Fatal(k.ListenAndServe())
 }

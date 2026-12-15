@@ -13,6 +13,12 @@ func NewCPUClient(baseURL string) *CPUClient {
 	return &CPUClient{baseURL: strings.TrimRight(baseURL, "/")}
 }
 
-func (c *CPUClient) Dispatch(ctx context.Context, pcb PCB) (DispatchResult, error) {
-	return postJSON[DispatchResult](ctx, c.baseURL+"/dispatch", pcb)
+func (c *CPUClient) Dispatch(ctx context.Context, req DispatchRequest) error {
+	_, err := sendJSON(ctx, c.baseURL+"/dispatch", req)
+	return err
+}
+
+func (c *CPUClient) Interrupt(ctx context.Context, req InterruptRequest) error {
+	_, err := sendJSON(ctx, c.baseURL+"/interrupt", req)
+	return err
 }
