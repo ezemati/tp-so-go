@@ -1,5 +1,10 @@
 package api
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 type Opcode string
 
 const (
@@ -11,9 +16,46 @@ const (
 	OpExit  Opcode = "EXIT"
 )
 
+// ArgCount returns the encoded argument count, or -1 for an unknown opcode.
+func (op Opcode) ArgCount() int {
+	switch op {
+	case OpNoOp, OpExit:
+		return 0
+	case OpIO, OpRead:
+		return 1
+	case OpWrite, OpCopy:
+		return 2
+	default:
+		return -1
+	}
+}
+
 type Instruction struct {
 	Op   Opcode   `json:"op"`
 	Args []uint32 `json:"args,omitempty"`
+}
+
+func (i *Instruction) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Op   Opcode    `json:"op"`
+		Args []*uint32 `json:"args"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	instruction := Instruction{Op: wire.Op}
+	if wire.Args != nil {
+		instruction.Args = make([]uint32, len(wire.Args))
+	}
+	for n, arg := range wire.Args {
+		// Decoding directly to uint32 would silently turn null into zero.
+		if arg == nil {
+			return fmt.Errorf("%s operand %d must be an unsigned integer", wire.Op, n+1)
+		}
+		instruction.Args[n] = *arg
+	}
+	*i = instruction
+	return nil
 }
 
 type Submission struct {
@@ -21,8 +63,27 @@ type Submission struct {
 	Instructions []Instruction `json:"instructions"`
 }
 
+func (s Submission) Validate() error {
+	if s.Size == 0 {
+		return fmt.Errorf("process size must be positive")
+	}
+	hasExit := false
+	for i, instruction := range s.Instructions {
+		if len(instruction.Args) != instruction.Op.ArgCount() {
+			return fmt.Errorf("instruction %d: invalid opcode or arguments for %q", i+1, instruction.Op)
+		}
+		hasExit = hasExit || instruction.Op == OpExit
+	}
+	if !hasExit {
+		return fmt.Errorf("program has no EXIT instruction")
+	}
+	return nil
+}
+
+type PID uint32
+
 type PCB struct {
-	PID          uint32        `json:"pid"`
+	PID          PID           `json:"pid"`
 	Size         uint32        `json:"size"`
 	Instructions []Instruction `json:"instructions"`
 	PC           uint32        `json:"pc"`

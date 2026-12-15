@@ -44,6 +44,7 @@ func (c *CPU) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case d := <-c.dispatches:
+			// TODO: Flush the TLB when switching to a different process.
 			reason, err := c.execute(d)
 			c.current.Store(nil)
 			if err != nil {
@@ -51,12 +52,28 @@ func (c *CPU) run(ctx context.Context) {
 			}
 			result := api.DispatchResult{DispatchID: d.DispatchID, PCB: d.PCB, Reason: reason}
 			log.Printf("PID %d: %s (PC=%d)", d.PCB.PID, reason, d.PCB.PC)
-			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err = c.kernel.CPUFinished(timeout, result)
-			cancel()
-			if err != nil {
-				log.Printf("PID %d: report dispatch %d: %v", d.PCB.PID, d.DispatchID, err)
-			}
+			c.reportCompletion(ctx, result)
+		}
+	}
+}
+
+func (c *CPU) reportCompletion(ctx context.Context, result api.DispatchResult) {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
+		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := c.kernel.CPUFinished(timeout, result)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if !api.IsRetryable(err) {
+			log.Printf("PID %d: report dispatch %d: %v", result.PCB.PID, result.DispatchID, err)
+			return
+		}
+		log.Printf("PID %d: report dispatch %d: %v; retrying in %s", result.PCB.PID, result.DispatchID, err, delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
 		}
 	}
 }
@@ -70,7 +87,7 @@ func (c *CPU) handler() http.Handler {
 
 func (c *CPU) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	var req api.DispatchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DispatchID == 0 || !validProgram(req.PCB) {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DispatchID == 0 || req.PCB.PID == 0 || !validProgram(req.PCB) {
 		http.Error(w, "invalid dispatch", http.StatusBadRequest)
 		return
 	}
@@ -126,6 +143,9 @@ func (c *CPU) execute(d *dispatch) (api.StopReason, error) {
 			time.Sleep(time.Duration(c.cfg.NoopDelayMS) * time.Millisecond)
 			pcb.PC++
 		default:
+			// TODO: Advance PC and return StopIO with the requested blocking time for I/O.
+			// TODO: Translate logical addresses and execute READ, WRITE, and COPY through Memoria.
+			// TODO: Apply FIFO/LRU TLB replacement and invalidate stale mappings on frame reuse.
 			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", op, pcb.PC)
 		}
 		select {

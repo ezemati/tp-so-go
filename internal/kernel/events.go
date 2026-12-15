@@ -6,8 +6,20 @@ type KernelEvent interface {
 	isKernelEvent()
 }
 
+type programSubmitted struct {
+	program api.Submission
+	reply   chan submissionResult
+}
+
+type dispatchFailed struct {
+	id  uint64
+	err error
+}
+
 type CpuFinished struct {
 	Result api.DispatchResult
 }
 
-func (CpuFinished) isKernelEvent() {}
+func (programSubmitted) isKernelEvent() {}
+func (dispatchFailed) isKernelEvent()   {}
+func (CpuFinished) isKernelEvent()      {}

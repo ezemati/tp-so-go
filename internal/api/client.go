@@ -4,10 +4,32 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 )
+
+type httpError struct {
+	error
+	status int
+}
+
+func IsRetryable(err error) bool {
+	var resp httpError
+	if errors.As(err, &resp) {
+		switch resp.status {
+		case 408, 429, 500, 502, 503, 504:
+			return true
+		}
+		return false
+	}
+	var op *net.OpError
+	return errors.As(err, &op) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 func postJSON[T any](ctx context.Context, url string, request any) (T, error) {
 	var response T
@@ -38,7 +60,12 @@ func sendJSON(ctx context.Context, url string, request any) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("POST %s: %s", url, resp.Status)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		message := resp.Status
+		if detail := strings.TrimSpace(string(body)); detail != "" {
+			message += ": " + detail
+		}
+		return nil, httpError{fmt.Errorf("POST %s: %s", url, message), resp.StatusCode}
 	}
 	return io.ReadAll(resp.Body)
 }

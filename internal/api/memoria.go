@@ -2,6 +2,7 @@ package api
 
 import "strings"
 
+// TODO: Add client methods for process lifecycle, paging parameters, and memory access.
 type MemoriaClient struct {
 	baseURL string
 }

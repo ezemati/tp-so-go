@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,14 +79,54 @@ func TestDispatchAndInterrupt(t *testing.T) {
 	}
 }
 
+func TestRetriesFailedCompletion(t *testing.T) {
+	var failed atomic.Bool
+	finished := make(chan api.DispatchResult, 1)
+	kernel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !failed.Swap(true) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var result api.DispatchResult
+		if err := json.NewDecoder(r.Body).Decode(&result); err != nil {
+			t.Error(err)
+		}
+		finished <- result
+	}))
+	defer kernel.Close()
+
+	cpu := New(t.Context(), Config{KernelURL: kernel.URL})
+	pcb := api.PCB{PID: 7, Instructions: []api.Instruction{{Op: api.OpExit}}}
+	cpu.dispatches <- &dispatch{DispatchRequest: api.DispatchRequest{DispatchID: 3, PCB: pcb}}
+	pcb.PC = 1
+	checkResult(t, finished, api.DispatchResult{DispatchID: 3, PCB: pcb, Reason: api.StopExit})
+}
+
+func TestCompletionDoesNotRetryBadRequest(t *testing.T) {
+	var calls atomic.Int32
+	kernel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer kernel.Close()
+
+	cpu := New(t.Context(), Config{KernelURL: kernel.URL})
+	cpu.reportCompletion(t.Context(), api.DispatchResult{DispatchID: 1, PCB: api.PCB{PID: 1}, Reason: api.StopExit})
+	if calls.Load() != 1 {
+		t.Fatal("retried a rejected completion")
+	}
+}
+
 func TestDispatchRejectsInvalidPrograms(t *testing.T) {
 	server := httptest.NewServer(New(t.Context(), Config{}).handler())
 	defer server.Close()
 	client := api.NewCPUClient(server.URL)
 	for _, pcb := range []api.PCB{
-		{PC: 2, Instructions: []api.Instruction{{Op: api.OpExit}}},
-		{Instructions: []api.Instruction{{Op: api.OpNoOp}}},
-		{Instructions: []api.Instruction{{Op: "UNKNOWN"}, {Op: api.OpExit}}},
+		{PID: 1, PC: 2, Instructions: []api.Instruction{{Op: api.OpExit}}},
+		{PID: 1, Instructions: []api.Instruction{{Op: api.OpNoOp}}},
+		{PID: 1, Instructions: []api.Instruction{{Op: "UNKNOWN"}, {Op: api.OpExit}}},
+		{PID: 0, Instructions: []api.Instruction{{Op: api.OpExit}}},
 	} {
 		if err := client.Dispatch(t.Context(), api.DispatchRequest{DispatchID: 1, PCB: pcb}); err == nil {
 			t.Errorf("accepted invalid PCB: %+v", pcb)
@@ -96,7 +137,7 @@ func TestDispatchRejectsInvalidPrograms(t *testing.T) {
 func TestUnsupportedInstructionReportsFailure(t *testing.T) {
 	client, finished := newTestCPU(t, 0)
 	// All known opcodes pass validation. Execution stops at the first unsupported one.
-	pcb := api.PCB{Instructions: []api.Instruction{
+	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{
 		{Op: api.OpNoOp}, {Op: api.OpRead}, {Op: api.OpWrite},
 		{Op: api.OpCopy}, {Op: api.OpIO}, {Op: api.OpExit},
 	}}

@@ -12,5 +12,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// TODO: Start the Memoria HTTP server and event loop for paging and swap.
 	fmt.Printf("Memoria config: %+v\n", settings)
 }

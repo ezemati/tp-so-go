@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"os"
+	"time"
 
 	"github.com/ezemati/tp-so-go/internal/consola"
 )
@@ -12,5 +15,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("Consola config: %+v\n", settings)
+	start := time.Now()
+	if err := consola.Run(context.Background(), settings, os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("Process exited successfully (elapsed: %s)\n", time.Since(start).Round(time.Millisecond))
 }
