@@ -20,6 +20,11 @@ type CpuFinished struct {
 	Result api.DispatchResult
 }
 
+type ioFinished struct {
+	pid api.PID
+}
+
+func (ioFinished) isKernelEvent()       {}
 func (programSubmitted) isKernelEvent() {}
 func (dispatchFailed) isKernelEvent()   {}
 func (CpuFinished) isKernelEvent()      {}

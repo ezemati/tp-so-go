@@ -37,12 +37,28 @@ func checkResult(t *testing.T, finished <-chan api.DispatchResult, want api.Disp
 	t.Helper()
 	select {
 	case got := <-finished:
+		if got.ExecutedMS < want.ExecutedMS {
+			t.Fatalf("executed %dms, want at least %dms", got.ExecutedMS, want.ExecutedMS)
+		}
+		want.ExecutedMS = got.ExecutedMS
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("missing completion")
 	}
+}
+
+func TestDispatchYieldsOnIO(t *testing.T) {
+	client, finished := newTestCPU(t, 10)
+	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{
+		{Op: api.OpNoOp}, {Op: api.OpIO, Args: []uint32{5000}}, {Op: api.OpExit},
+	}}
+	if err := client.Dispatch(t.Context(), api.DispatchRequest{DispatchID: 1, PCB: pcb}); err != nil {
+		t.Fatal(err)
+	}
+	pcb.PC = 2
+	checkResult(t, finished, api.DispatchResult{DispatchID: 1, PCB: pcb, Reason: api.StopIO, IODurationMS: 5000, ExecutedMS: 10})
 }
 
 func TestDispatchAndInterrupt(t *testing.T) {
@@ -64,7 +80,7 @@ func TestDispatchAndInterrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 	pcb.PC = 2
-	checkResult(t, finished, api.DispatchResult{DispatchID: 1, PCB: pcb, Reason: api.StopPreempted})
+	checkResult(t, finished, api.DispatchResult{DispatchID: 1, PCB: pcb, Reason: api.StopPreempted, ExecutedMS: 100})
 
 	if err := client.Dispatch(t.Context(), api.DispatchRequest{DispatchID: 2, PCB: pcb}); err != nil {
 		t.Fatal(err)
@@ -126,6 +142,7 @@ func TestDispatchRejectsInvalidPrograms(t *testing.T) {
 		{PID: 1, PC: 2, Instructions: []api.Instruction{{Op: api.OpExit}}},
 		{PID: 1, Instructions: []api.Instruction{{Op: api.OpNoOp}}},
 		{PID: 1, Instructions: []api.Instruction{{Op: "UNKNOWN"}, {Op: api.OpExit}}},
+		{PID: 1, Instructions: []api.Instruction{{Op: api.OpIO}, {Op: api.OpExit}}},
 		{PID: 0, Instructions: []api.Instruction{{Op: api.OpExit}}},
 	} {
 		if err := client.Dispatch(t.Context(), api.DispatchRequest{DispatchID: 1, PCB: pcb}); err == nil {
@@ -139,7 +156,7 @@ func TestUnsupportedInstructionReportsFailure(t *testing.T) {
 	// All known opcodes pass validation. Execution stops at the first unsupported one.
 	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{
 		{Op: api.OpNoOp}, {Op: api.OpRead}, {Op: api.OpWrite},
-		{Op: api.OpCopy}, {Op: api.OpIO}, {Op: api.OpExit},
+		{Op: api.OpCopy}, {Op: api.OpIO, Args: []uint32{1}}, {Op: api.OpExit},
 	}}
 	req := api.DispatchRequest{DispatchID: 3, PCB: pcb}
 	if err := client.Dispatch(t.Context(), req); err != nil {

@@ -21,7 +21,8 @@ type CPU struct {
 
 type dispatch struct {
 	api.DispatchRequest
-	interrupt chan struct{}
+	interrupt    chan struct{}
+	ioDurationMS uint32
 }
 
 func New(ctx context.Context, cfg Config) *CPU {
@@ -45,12 +46,17 @@ func (c *CPU) run(ctx context.Context) {
 			return
 		case d := <-c.dispatches:
 			// TODO: Flush the TLB when switching to a different process.
+			start := time.Now()
 			reason, err := c.execute(d)
+			elapsed := time.Since(start).Milliseconds()
 			c.current.Store(nil)
 			if err != nil {
 				log.Printf("PID %d: dispatch %d: %v", d.PCB.PID, d.DispatchID, err)
 			}
-			result := api.DispatchResult{DispatchID: d.DispatchID, PCB: d.PCB, Reason: reason}
+			result := api.DispatchResult{
+				DispatchID: d.DispatchID, PCB: d.PCB, Reason: reason,
+				IODurationMS: d.ioDurationMS, ExecutedMS: elapsed,
+			}
 			log.Printf("PID %d: %s (PC=%d)", d.PCB.PID, reason, d.PCB.PC)
 			c.reportCompletion(ctx, result)
 		}
@@ -121,7 +127,11 @@ func validProgram(pcb api.PCB) bool {
 		switch pcb.Instructions[pc].Op {
 		case api.OpExit:
 			return true
-		case api.OpNoOp, api.OpIO, api.OpRead, api.OpWrite, api.OpCopy:
+		case api.OpIO:
+			if len(pcb.Instructions[pc].Args) != 1 {
+				return false
+			}
+		case api.OpNoOp, api.OpRead, api.OpWrite, api.OpCopy:
 			continue
 		default:
 			return false
@@ -139,11 +149,14 @@ func (c *CPU) execute(d *dispatch) (api.StopReason, error) {
 		case api.OpExit:
 			pcb.PC++
 			return api.StopExit, nil
+		case api.OpIO:
+			d.ioDurationMS = pcb.Instructions[pcb.PC].Args[0]
+			pcb.PC++
+			return api.StopIO, nil
 		case api.OpNoOp:
 			time.Sleep(time.Duration(c.cfg.NoopDelayMS) * time.Millisecond)
 			pcb.PC++
 		default:
-			// TODO: Advance PC and return StopIO with the requested blocking time for I/O.
 			// TODO: Translate logical addresses and execute READ, WRITE, and COPY through Memoria.
 			// TODO: Apply FIFO/LRU TLB replacement and invalidate stale mappings on frame reuse.
 			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", op, pcb.PC)

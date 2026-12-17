@@ -110,7 +110,9 @@ type InterruptRequest struct {
 }
 
 type DispatchResult struct {
-	DispatchID uint64     `json:"dispatch_id"`
-	PCB        PCB        `json:"pcb"`
-	Reason     StopReason `json:"reason"`
+	DispatchID   uint64     `json:"dispatch_id"`
+	PCB          PCB        `json:"pcb"`
+	Reason       StopReason `json:"reason"`
+	IODurationMS uint32     `json:"io_duration_ms,omitempty"`
+	ExecutedMS   int64      `json:"executed_ms"`
 }

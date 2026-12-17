@@ -1,0 +1,4 @@
+// Start after io.txt. This shorter request waits for the same device.
+I/O 500
+NO_OP 1
+EXIT

@@ -1,0 +1,7 @@
+// Run first. Each I/O duration is in milliseconds.
+NO_OP 1
+I/O 3000
+NO_OP 1
+I/O 1500
+NO_OP 1
+EXIT

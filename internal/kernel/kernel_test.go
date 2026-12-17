@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ezemati/tp-so-go/internal/api"
@@ -62,6 +63,124 @@ func TestAdmissionAndDispatchFIFO(t *testing.T) {
 	}
 	if k.exec != nil || len(k.readyQueue) != 0 || len(k.newQueue) != 0 {
 		t.Fatal("scheduler not empty after final EXIT")
+	}
+}
+
+func TestFIFOIOAndBlockedAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		k := &Kernel{
+			cfg:        Config{MultiprogrammingDegree: 3, SchedulingAlgorithm: "FIFO"},
+			ioRequests: make(chan ioRequest, 1), events: make(chan KernelEvent, 2),
+		}
+		go k.runIODevice(ctx)
+		start := time.Now()
+		for i, ms := range []uint32{60, 10} {
+			k.dispatchID++
+			k.exec = &process{pcb: api.PCB{PID: api.PID(i + 1)}}
+			k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ms})
+		}
+
+		// Both the active and queued I/O requests still occupy admission slots.
+		k.exec = &process{pcb: api.PCB{PID: 3}}
+		k.newQueue = []process{{pcb: api.PCB{PID: 4}}}
+		k.schedule(ctx)
+		if len(k.newQueue) != 1 {
+			t.Fatal("admitted PID 4 while two processes were blocked and one was running")
+		}
+		k.onIOFinished(ctx, ioFinished{pid: 2})
+		if len(k.readyQueue) != 0 {
+			t.Fatal("a completion for the queued PID released the active request")
+		}
+
+		for i, want := range []time.Duration{60 * time.Millisecond, 70 * time.Millisecond} {
+			event := receive(t, ctx, k.events).(ioFinished)
+			pid := api.PID(i + 1)
+			if event.pid != pid || time.Since(start) != want {
+				t.Fatalf("got %+v at %v, want PID %d at %v", event, time.Since(start), pid, want)
+			}
+			k.onIOFinished(ctx, event)
+		}
+		k.onIOFinished(ctx, ioFinished{pid: 2})
+		if len(k.readyQueue) != 2 || k.readyQueue[0].pcb.PID != 1 || k.readyQueue[1].pcb.PID != 2 {
+			t.Fatalf("want READY [1, 2], got %+v", k.readyQueue)
+		}
+	})
+}
+
+func TestBurstEstimateAcrossPreemptions(t *testing.T) {
+	k := &Kernel{cfg: Config{InitialEstimateMS: 1000, Alpha: .25, SchedulingAlgorithm: "SRT"}, ioRequests: make(chan ioRequest, 1)}
+	k.onSubmit(programSubmitted{reply: make(chan submissionResult, 1)})
+	k.exec = &k.newQueue[0]
+	k.newQueue = nil
+	for _, remaining := range []float64{700, 400} {
+		k.dispatchID++
+		k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
+		k.exec = &k.readyQueue[0]
+		k.readyQueue = nil
+		if k.exec.remainingMS() != remaining || k.exec.estimateMS != 1000 {
+			t.Fatalf("want %vms remaining with unchanged estimate, got %+v", remaining, k.exec)
+		}
+	}
+	k.dispatchID++
+	k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
+	p := k.blockedQueue[0].process
+	if p.estimateMS != 950 || p.remainingMS() != 950 {
+		t.Fatalf("expected 25%% of 800ms + 75%% of 1000ms with a fresh burst, got %+v", p)
+	}
+}
+
+func TestSRTPreemptionAndResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	dispatches := make(chan api.DispatchRequest, 4)
+	interrupts := make(chan api.InterruptRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/interrupt" {
+			var req api.InterruptRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			interrupts <- req
+		} else {
+			var req api.DispatchRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			dispatches <- req
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	k := New(ctx, Config{CPUURL: server.URL, MultiprogrammingDegree: 2, SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5})
+	first, second := make(chan submissionResult, 1), make(chan submissionResult, 1)
+	k.events <- programSubmitted{reply: first}
+	k.events <- programSubmitted{reply: second}
+	a := receive(t, ctx, dispatches)
+	if got := receive(t, ctx, interrupts); got.DispatchID != a.DispatchID {
+		t.Fatalf("wrong interrupt: %+v", got)
+	}
+	a.PCB.PC++
+	k.events <- CpuFinished{api.DispatchResult{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopPreempted, ExecutedMS: 100}}
+	resumed := receive(t, ctx, dispatches)
+	if resumed.PCB.PID != a.PCB.PID || resumed.PCB.PC != 1 || resumed.DispatchID == a.DispatchID {
+		t.Fatalf("shortest process not resumed: %+v", resumed)
+	}
+	k.events <- CpuFinished{api.DispatchResult{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopError}}
+	resumed.PCB.PC++
+	k.events <- CpuFinished{api.DispatchResult{DispatchID: resumed.DispatchID, PCB: resumed.PCB, Reason: api.StopIO, IODurationMS: 5, ExecutedMS: 100}}
+	b := receive(t, ctx, dispatches)
+	if got := receive(t, ctx, interrupts); got.DispatchID != b.DispatchID || b.PCB.PID == a.PCB.PID {
+		t.Fatalf("wrong I/O return interrupt: %+v for %+v", got, b)
+	}
+	b.PCB.PC++
+	k.events <- CpuFinished{api.DispatchResult{DispatchID: b.DispatchID, PCB: b.PCB, Reason: api.StopPreempted, ExecutedMS: 200}}
+	for i, reply := range []chan submissionResult{first, second} {
+		req := receive(t, ctx, dispatches)
+		if req.PCB.PID != api.PID(i+1) || req.PCB.PC != uint32(2-i) || req.DispatchID <= b.DispatchID || len(reply) != 0 {
+			t.Fatalf("incorrect resume or premature reply: %+v", req)
+		}
+		k.events <- CpuFinished{api.DispatchResult{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}}
+		if result := receive(t, ctx, reply); result.err != nil {
+			t.Fatal(result.err)
+		}
 	}
 }
 

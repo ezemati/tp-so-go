@@ -1,0 +1,3 @@
+// Run alongside io.txt to compare FIFO and SRT when I/O finishes.
+NO_OP 8
+EXIT
