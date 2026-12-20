@@ -16,9 +16,7 @@ type dispatchFailed struct {
 	err error
 }
 
-type CpuFinished struct {
-	Result api.DispatchResult
-}
+type cpuFinished api.DispatchResult
 
 type ioFinished struct {
 	pid api.PID
@@ -27,4 +25,4 @@ type ioFinished struct {
 func (ioFinished) isKernelEvent()       {}
 func (programSubmitted) isKernelEvent() {}
 func (dispatchFailed) isKernelEvent()   {}
-func (CpuFinished) isKernelEvent()      {}
+func (cpuFinished) isKernelEvent()      {}

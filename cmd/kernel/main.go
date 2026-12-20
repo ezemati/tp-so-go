@@ -12,6 +12,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	k := kernel.New(context.Background(), settings)
-	log.Fatal(k.ListenAndServe())
+	server := kernel.New(context.Background(), settings)
+	log.Fatal(server.ListenAndServe())
 }

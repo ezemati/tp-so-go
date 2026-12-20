@@ -2,9 +2,7 @@ package kernel
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"math"
 	"net/http"
@@ -18,48 +16,12 @@ const eventQueueCapacity = 64
 const dispatchTimeout = 5 * time.Second
 
 type Kernel struct {
-	cfg    Config
-	cpu    *api.CPUClient
-	events chan KernelEvent
-	done   <-chan struct{}
-
-	newQueue         []process
-	readyQueue       []process
-	blockedQueue     []blockedProcess
-	ioRequests       chan ioRequest
-	exec             *process
-	dispatchAccepted chan struct{}
-	lastPID          api.PID
-	dispatchID       uint64
-
-	// TODO: Uncomment and maintain this map when Kernel needs to look up arbitrary processes by PID.
-	// processes map[api.PID]*process
-}
-
-type process struct {
-	pcb        api.PCB
-	reply      chan submissionResult
-	estimateMS float64
-	executedMS int64
-}
-
-func (p process) remainingMS() float64 {
-	return p.estimateMS - float64(p.executedMS)
-}
-
-type blockedProcess struct {
-	process  process
-	duration time.Duration
-}
-
-type ioRequest struct {
-	pid      api.PID
-	duration time.Duration
-}
-
-type submissionResult struct {
-	status int
-	err    error
+	cfg        Config
+	cpu        *api.CPUClient
+	events     chan KernelEvent
+	done       <-chan struct{}
+	ioRequests chan ioRequest
+	State
 }
 
 func New(ctx context.Context, cfg Config) *Kernel {
@@ -76,7 +38,7 @@ func New(ctx context.Context, cfg Config) *Kernel {
 }
 
 func (k *Kernel) ListenAndServe() error {
-	return http.ListenAndServe(k.cfg.ListenAddr, k.handler())
+	return http.ListenAndServe(k.cfg.ListenAddr, k.Routes())
 }
 
 func (k *Kernel) run(ctx context.Context) {
@@ -88,8 +50,8 @@ func (k *Kernel) run(ctx context.Context) {
 			switch e := event.(type) {
 			case programSubmitted:
 				k.onSubmit(e)
-			case CpuFinished:
-				k.onCPUFinished(e.Result)
+			case cpuFinished:
+				k.onCPUFinished(e)
 			case ioFinished:
 				k.onIOFinished(ctx, e)
 			case dispatchFailed:
@@ -184,7 +146,7 @@ func (k *Kernel) dispatch(ctx context.Context, req api.DispatchRequest, dispatch
 	close(dispatchAccepted)
 }
 
-func (k *Kernel) onCPUFinished(result api.DispatchResult) {
+func (k *Kernel) onCPUFinished(result cpuFinished) {
 	if k.exec == nil || result.DispatchID != k.dispatchID || result.PCB.PID != k.exec.pcb.PID {
 		return
 	}
@@ -232,6 +194,11 @@ func (k *Kernel) onIOFinished(ctx context.Context, e ioFinished) {
 	}
 }
 
+type ioRequest struct {
+	pid      api.PID
+	duration time.Duration
+}
+
 func (k *Kernel) runIODevice(ctx context.Context) {
 	for {
 		select {
@@ -264,72 +231,4 @@ func (k *Kernel) finish(status int, err error) {
 		log.Printf("PID %d: EXEC -> EXIT (PC=%d)", p.pcb.PID, p.pcb.PC)
 	}
 	p.reply <- submissionResult{status: status, err: err}
-}
-
-func (k *Kernel) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	var program api.Submission
-	if !decodeRequest(r, &program) {
-		http.Error(w, "invalid submission", http.StatusBadRequest)
-		return
-	}
-	if err := program.Validate(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if k.cfg.MultiprogrammingDegree <= 0 {
-		http.Error(w, "no admission slots configured", http.StatusServiceUnavailable)
-		return
-	}
-
-	reply := make(chan submissionResult, 1)
-	select {
-	case k.events <- programSubmitted{program: program, reply: reply}:
-	case <-r.Context().Done():
-		return
-	case <-k.done:
-		http.Error(w, "Kernel stopped", http.StatusServiceUnavailable)
-		return
-	}
-	select {
-	case result := <-reply:
-		if result.err != nil {
-			http.Error(w, result.err.Error(), result.status)
-			return
-		}
-		w.WriteHeader(result.status)
-	case <-r.Context().Done():
-	case <-k.done:
-		http.Error(w, "Kernel stopped", http.StatusServiceUnavailable)
-	}
-}
-
-func (k *Kernel) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /submit", k.handleSubmit)
-	mux.HandleFunc("POST /cpu-finished", func(w http.ResponseWriter, r *http.Request) {
-		var result api.DispatchResult
-		if !decodeRequest(r, &result) || result.DispatchID == 0 || result.PCB.PID == 0 || result.ExecutedMS < 0 {
-			http.Error(w, "invalid dispatch result", http.StatusBadRequest)
-			return
-		}
-		switch result.Reason {
-		case api.StopExit, api.StopError, api.StopIO, api.StopPreempted:
-		default:
-			http.Error(w, "invalid dispatch result", http.StatusBadRequest)
-			return
-		}
-		select {
-		case k.events <- CpuFinished{Result: result}:
-			w.WriteHeader(http.StatusAccepted)
-		case <-r.Context().Done():
-		case <-k.done:
-			http.Error(w, "Kernel stopped", http.StatusServiceUnavailable)
-		}
-	})
-	return mux
-}
-
-func decodeRequest(r *http.Request, value any) bool {
-	decoder := json.NewDecoder(r.Body)
-	return decoder.Decode(value) == nil && decoder.Decode(new(json.RawMessage)) == io.EOF
 }

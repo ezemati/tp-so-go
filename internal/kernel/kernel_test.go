@@ -19,7 +19,7 @@ func TestSubmitRejectsNullOperand(t *testing.T) {
 	body := strings.NewReader(`{"size":64,"instructions":[{"op":"WRITE","args":[0,null]},{"op":"EXIT"}]}`)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/submit", body)
 	res := httptest.NewRecorder()
-	k.handler().ServeHTTP(res, req)
+	k.Routes().ServeHTTP(res, req)
 	if res.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for null operand, got %d: %s", res.Code, res.Body)
 	}
@@ -58,7 +58,7 @@ func TestAdmissionAndDispatchFIFO(t *testing.T) {
 			t.Fatalf("dispatch %d: got size %d, want %d", i+1, req.PCB.Size, size)
 		}
 		req.PCB.PC++
-		k.onCPUFinished(api.DispatchResult{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit})
+		k.onCPUFinished(cpuFinished{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit})
 		k.schedule(ctx)
 	}
 	if k.exec != nil || len(k.readyQueue) != 0 || len(k.newQueue) != 0 {
@@ -79,7 +79,7 @@ func TestFIFOIOAndBlockedAdmission(t *testing.T) {
 		for i, ms := range []uint32{60, 10} {
 			k.dispatchID++
 			k.exec = &process{pcb: api.PCB{PID: api.PID(i + 1)}}
-			k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ms})
+			k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ms})
 		}
 
 		// Both the active and queued I/O requests still occupy admission slots.
@@ -116,7 +116,7 @@ func TestBurstEstimateAcrossPreemptions(t *testing.T) {
 	k.newQueue = nil
 	for _, remaining := range []float64{700, 400} {
 		k.dispatchID++
-		k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
+		k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
 		k.exec = &k.readyQueue[0]
 		k.readyQueue = nil
 		if k.exec.remainingMS() != remaining || k.exec.estimateMS != 1000 {
@@ -124,7 +124,7 @@ func TestBurstEstimateAcrossPreemptions(t *testing.T) {
 		}
 	}
 	k.dispatchID++
-	k.onCPUFinished(api.DispatchResult{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
+	k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
 	p := k.blockedQueue[0].process
 	if p.estimateMS != 950 || p.remainingMS() != 950 {
 		t.Fatalf("expected 25%% of 800ms + 75%% of 1000ms with a fresh burst, got %+v", p)
@@ -158,26 +158,26 @@ func TestSRTPreemptionAndResume(t *testing.T) {
 		t.Fatalf("wrong interrupt: %+v", got)
 	}
 	a.PCB.PC++
-	k.events <- CpuFinished{api.DispatchResult{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopPreempted, ExecutedMS: 100}}
+	k.events <- cpuFinished{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopPreempted, ExecutedMS: 100}
 	resumed := receive(t, ctx, dispatches)
 	if resumed.PCB.PID != a.PCB.PID || resumed.PCB.PC != 1 || resumed.DispatchID == a.DispatchID {
 		t.Fatalf("shortest process not resumed: %+v", resumed)
 	}
-	k.events <- CpuFinished{api.DispatchResult{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopError}}
+	k.events <- cpuFinished{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopError}
 	resumed.PCB.PC++
-	k.events <- CpuFinished{api.DispatchResult{DispatchID: resumed.DispatchID, PCB: resumed.PCB, Reason: api.StopIO, IODurationMS: 5, ExecutedMS: 100}}
+	k.events <- cpuFinished{DispatchID: resumed.DispatchID, PCB: resumed.PCB, Reason: api.StopIO, IODurationMS: 5, ExecutedMS: 100}
 	b := receive(t, ctx, dispatches)
 	if got := receive(t, ctx, interrupts); got.DispatchID != b.DispatchID || b.PCB.PID == a.PCB.PID {
 		t.Fatalf("wrong I/O return interrupt: %+v for %+v", got, b)
 	}
 	b.PCB.PC++
-	k.events <- CpuFinished{api.DispatchResult{DispatchID: b.DispatchID, PCB: b.PCB, Reason: api.StopPreempted, ExecutedMS: 200}}
+	k.events <- cpuFinished{DispatchID: b.DispatchID, PCB: b.PCB, Reason: api.StopPreempted, ExecutedMS: 200}
 	for i, reply := range []chan submissionResult{first, second} {
 		req := receive(t, ctx, dispatches)
 		if req.PCB.PID != api.PID(i+1) || req.PCB.PC != uint32(2-i) || req.DispatchID <= b.DispatchID || len(reply) != 0 {
 			t.Fatalf("incorrect resume or premature reply: %+v", req)
 		}
-		k.events <- CpuFinished{api.DispatchResult{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}}
+		k.events <- cpuFinished{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}
 		if result := receive(t, ctx, reply); result.err != nil {
 			t.Fatal(result.err)
 		}
@@ -270,7 +270,7 @@ func stubCPU(t *testing.T, status func(api.DispatchRequest) int) (string, <-chan
 
 func newTestKernelClient(t *testing.T, ctx context.Context, cpuURL string) *api.KernelClient {
 	t.Helper()
-	server := httptest.NewServer(New(ctx, Config{CPUURL: cpuURL, MultiprogrammingDegree: 1}).handler())
+	server := httptest.NewServer(New(ctx, Config{CPUURL: cpuURL, MultiprogrammingDegree: 1}).Routes())
 	t.Cleanup(server.Close)
 	return api.NewKernelClient(server.URL)
 }
@@ -297,7 +297,7 @@ func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
 
 func TestCPUFinished(t *testing.T) {
 	k := &Kernel{events: make(chan KernelEvent, 1)}
-	server := httptest.NewServer(k.handler())
+	server := httptest.NewServer(k.Routes())
 	defer server.Close()
 	result := api.DispatchResult{DispatchID: 2, PCB: api.PCB{PID: 7, PC: 3}, Reason: api.StopExit}
 	if err := api.NewKernelClient(server.URL).CPUFinished(t.Context(), result); err != nil {
@@ -305,7 +305,7 @@ func TestCPUFinished(t *testing.T) {
 	}
 	select {
 	case got := <-k.events:
-		if !reflect.DeepEqual(got, CpuFinished{Result: result}) {
+		if !reflect.DeepEqual(got, cpuFinished(result)) {
 			t.Fatalf("unexpected event: %+v", got)
 		}
 	default:

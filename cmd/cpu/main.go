@@ -12,6 +12,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	processor := cpu.New(context.Background(), settings)
-	log.Fatal(processor.ListenAndServe())
+	server := cpu.New(context.Background(), settings)
+	log.Fatal(server.ListenAndServe())
 }
