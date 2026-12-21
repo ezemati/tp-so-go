@@ -76,10 +76,10 @@ func TestFIFOIOAndBlockedAdmission(t *testing.T) {
 		}
 		go k.runIODevice(ctx)
 		start := time.Now()
-		for i, ms := range []uint32{60, 10} {
+		for i, ioDurationMS := range []uint32{60, 10} {
 			k.dispatchID++
 			k.exec = &process{pcb: api.PCB{PID: api.PID(i + 1)}}
-			k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ms})
+			k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ioDurationMS})
 		}
 
 		// Both the active and queued I/O requests still occupy admission slots.
@@ -114,20 +114,20 @@ func TestBurstEstimateAcrossPreemptions(t *testing.T) {
 	k.onSubmit(programSubmitted{reply: make(chan submissionResult, 1)})
 	k.exec = &k.newQueue[0]
 	k.newQueue = nil
-	for _, remaining := range []float64{700, 400} {
+	for _, wantRemainingMS := range []float64{700, 400} {
 		k.dispatchID++
 		k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
 		k.exec = &k.readyQueue[0]
 		k.readyQueue = nil
-		if k.exec.remainingMS() != remaining || k.exec.estimateMS != 1000 {
-			t.Fatalf("want %vms remaining with unchanged estimate, got %+v", remaining, k.exec)
+		if k.exec.remainingMS() != wantRemainingMS || k.exec.estimateMS != 1000 {
+			t.Fatalf("want %vms remaining with unchanged estimate, got %+v", wantRemainingMS, k.exec)
 		}
 	}
 	k.dispatchID++
 	k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
-	p := k.blockedQueue[0].process
-	if p.estimateMS != 950 || p.remainingMS() != 950 {
-		t.Fatalf("expected 25%% of 800ms + 75%% of 1000ms with a fresh burst, got %+v", p)
+	blocked := k.blockedQueue[0].process
+	if blocked.estimateMS != 950 || blocked.remainingMS() != 950 {
+		t.Fatalf("expected 25%% of 800ms + 75%% of 1000ms with a fresh burst, got %+v", blocked)
 	}
 }
 
@@ -149,32 +149,35 @@ func TestSRTPreemptionAndResume(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(server.Close)
-	k := New(ctx, Config{CPUURL: server.URL, MultiprogrammingDegree: 2, SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5})
-	first, second := make(chan submissionResult, 1), make(chan submissionResult, 1)
-	k.events <- programSubmitted{reply: first}
-	k.events <- programSubmitted{reply: second}
-	a := receive(t, ctx, dispatches)
-	if got := receive(t, ctx, interrupts); got.DispatchID != a.DispatchID {
+	k := New(ctx, Config{
+		CPUURL: server.URL, MultiprogrammingDegree: 2,
+		SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5,
+	})
+	firstReply, secondReply := make(chan submissionResult, 1), make(chan submissionResult, 1)
+	k.events <- programSubmitted{reply: firstReply}
+	k.events <- programSubmitted{reply: secondReply}
+	firstRun := receive(t, ctx, dispatches)
+	if got := receive(t, ctx, interrupts); got.DispatchID != firstRun.DispatchID {
 		t.Fatalf("wrong interrupt: %+v", got)
 	}
-	a.PCB.PC++
-	k.events <- cpuFinished{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopPreempted, ExecutedMS: 100}
+	firstRun.PCB.PC++
+	k.events <- cpuFinished{DispatchID: firstRun.DispatchID, PCB: firstRun.PCB, Reason: api.StopPreempted, ExecutedMS: 100}
 	resumed := receive(t, ctx, dispatches)
-	if resumed.PCB.PID != a.PCB.PID || resumed.PCB.PC != 1 || resumed.DispatchID == a.DispatchID {
+	if resumed.PCB.PID != firstRun.PCB.PID || resumed.PCB.PC != 1 || resumed.DispatchID == firstRun.DispatchID {
 		t.Fatalf("shortest process not resumed: %+v", resumed)
 	}
-	k.events <- cpuFinished{DispatchID: a.DispatchID, PCB: a.PCB, Reason: api.StopError}
+	k.events <- cpuFinished{DispatchID: firstRun.DispatchID, PCB: firstRun.PCB, Reason: api.StopError}
 	resumed.PCB.PC++
 	k.events <- cpuFinished{DispatchID: resumed.DispatchID, PCB: resumed.PCB, Reason: api.StopIO, IODurationMS: 5, ExecutedMS: 100}
-	b := receive(t, ctx, dispatches)
-	if got := receive(t, ctx, interrupts); got.DispatchID != b.DispatchID || b.PCB.PID == a.PCB.PID {
-		t.Fatalf("wrong I/O return interrupt: %+v for %+v", got, b)
+	secondRun := receive(t, ctx, dispatches)
+	if got := receive(t, ctx, interrupts); got.DispatchID != secondRun.DispatchID || secondRun.PCB.PID == firstRun.PCB.PID {
+		t.Fatalf("wrong I/O return interrupt: %+v for %+v", got, secondRun)
 	}
-	b.PCB.PC++
-	k.events <- cpuFinished{DispatchID: b.DispatchID, PCB: b.PCB, Reason: api.StopPreempted, ExecutedMS: 200}
-	for i, reply := range []chan submissionResult{first, second} {
+	secondRun.PCB.PC++
+	k.events <- cpuFinished{DispatchID: secondRun.DispatchID, PCB: secondRun.PCB, Reason: api.StopPreempted, ExecutedMS: 200}
+	for i, reply := range []chan submissionResult{firstReply, secondReply} {
 		req := receive(t, ctx, dispatches)
-		if req.PCB.PID != api.PID(i+1) || req.PCB.PC != uint32(2-i) || req.DispatchID <= b.DispatchID || len(reply) != 0 {
+		if req.PCB.PID != api.PID(i+1) || req.PCB.PC != uint32(2-i) || req.DispatchID <= secondRun.DispatchID || len(reply) != 0 {
 			t.Fatalf("incorrect resume or premature reply: %+v", req)
 		}
 		k.events <- cpuFinished{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}
@@ -196,18 +199,18 @@ func TestSubmitWaitsForMatchingCompletion(t *testing.T) {
 	})
 	client := newTestKernelClient(t, ctx, cpuURL)
 
-	first := submitAsync(ctx, client, 64)
+	firstReply := submitAsync(ctx, client, 64)
 	firstRun := receive(t, ctx, dispatches)
-	second := submitAsync(ctx, client, 128)
-	postResult := func(id uint64, pcb api.PCB, reason api.StopReason) {
+	secondReply := submitAsync(ctx, client, 128)
+	postResult := func(dispatchID uint64, pcb api.PCB, reason api.StopReason) {
 		t.Helper()
-		if err := client.CPUFinished(ctx, api.DispatchResult{DispatchID: id, PCB: pcb, Reason: reason}); err != nil {
+		if err := client.CPUFinished(ctx, api.DispatchResult{DispatchID: dispatchID, PCB: pcb, Reason: reason}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	firstRun.PCB.PC++
 	postResult(firstRun.DispatchID, firstRun.PCB, api.StopExit)
-	if err := receive(t, ctx, first); err != nil {
+	if err := receive(t, ctx, firstReply); err != nil {
 		t.Fatal(err)
 	}
 	secondRun := receive(t, ctx, dispatches)
@@ -219,7 +222,7 @@ func TestSubmitWaitsForMatchingCompletion(t *testing.T) {
 	postResult(firstRun.DispatchID, secondRun.PCB, api.StopExit)
 	postResult(secondRun.DispatchID, firstRun.PCB, api.StopExit)
 	postResult(secondRun.DispatchID, secondRun.PCB, api.StopError)
-	if err := receive(t, ctx, second); err == nil || !strings.Contains(err.Error(), "500 Internal Server Error") {
+	if err := receive(t, ctx, secondReply); err == nil || !strings.Contains(err.Error(), "500 Internal Server Error") {
 		t.Fatalf("second submission should report StopError, got %v", err)
 	}
 }
@@ -235,18 +238,18 @@ func TestDispatchFailureReleasesSlot(t *testing.T) {
 	})
 	client := newTestKernelClient(t, ctx, cpuURL)
 
-	first := submitAsync(ctx, client, 64)
-	if err := receive(t, ctx, first); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
+	firstReply := submitAsync(ctx, client, 64)
+	if err := receive(t, ctx, firstReply); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
 		t.Fatalf("first submission should report dispatch failure, got %v", err)
 	}
 	receive(t, ctx, dispatches) // Discard the rejected dispatch.
-	second := submitAsync(ctx, client, 128)
+	secondReply := submitAsync(ctx, client, 128)
 	req := receive(t, ctx, dispatches)
 	req.PCB.PC++
 	if err := client.CPUFinished(ctx, api.DispatchResult{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}); err != nil {
 		t.Fatal(err)
 	}
-	if err := receive(t, ctx, second); err != nil {
+	if err := receive(t, ctx, secondReply); err != nil {
 		t.Fatal(err)
 	}
 }

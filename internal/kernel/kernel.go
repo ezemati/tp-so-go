@@ -78,65 +78,65 @@ func (k *Kernel) onSubmit(e programSubmitted) {
 }
 
 func (k *Kernel) schedule(ctx context.Context) {
-	admitted := len(k.readyQueue) + len(k.blockedQueue)
+	occupiedSlots := len(k.readyQueue) + len(k.blockedQueue)
 	if k.exec != nil {
-		admitted++
+		occupiedSlots++
 	}
 	// TODO: Prefer SUSPENDED-READY processes over NEW when admitting into READY.
-	for len(k.newQueue) > 0 && admitted < k.cfg.MultiprogrammingDegree {
-		p := k.newQueue[0]
+	for len(k.newQueue) > 0 && occupiedSlots < k.cfg.MultiprogrammingDegree {
+		newProcess := k.newQueue[0]
 		// TODO: Allocate the page tables and swap file through Memoria before moving NEW to READY.
 		k.newQueue = slices.Delete(k.newQueue, 0, 1)
-		k.makeReady(ctx, p, "NEW")
-		admitted++
+		k.makeReady(ctx, newProcess, "NEW")
+		occupiedSlots++
 	}
 	if k.exec != nil || len(k.readyQueue) == 0 {
 		return
 	}
-	best := 0
+	nextReadyIndex := 0
 	if k.cfg.SchedulingAlgorithm == "SRT" {
 		for i := range k.readyQueue {
-			if k.readyQueue[i].remainingMS() < k.readyQueue[best].remainingMS() {
-				best = i
+			if k.readyQueue[i].remainingMS() < k.readyQueue[nextReadyIndex].remainingMS() {
+				nextReadyIndex = i
 			}
 		}
 	}
-	p := k.readyQueue[best]
-	k.readyQueue = slices.Delete(k.readyQueue, best, best+1)
-	k.exec = &p
+	nextProcess := k.readyQueue[nextReadyIndex]
+	k.readyQueue = slices.Delete(k.readyQueue, nextReadyIndex, nextReadyIndex+1)
+	k.exec = &nextProcess
 	k.dispatchID++
-	req := api.DispatchRequest{DispatchID: k.dispatchID, PCB: p.pcb}
-	log.Printf("PID %d: READY -> EXEC (dispatch %d)", p.pcb.PID, req.DispatchID)
+	req := api.DispatchRequest{DispatchID: k.dispatchID, PCB: nextProcess.pcb}
+	log.Printf("PID %d: READY -> EXEC (dispatch %d)", nextProcess.pcb.PID, req.DispatchID)
 	k.dispatchAccepted = make(chan struct{})
 	go k.dispatch(ctx, req, k.dispatchAccepted)
 }
 
-func (k *Kernel) makeReady(ctx context.Context, p process, from string) {
-	k.readyQueue = append(k.readyQueue, p)
-	log.Printf("PID %d: %s -> READY", p.pcb.PID, from)
+func (k *Kernel) makeReady(ctx context.Context, proc process, previousState string) {
+	k.readyQueue = append(k.readyQueue, proc)
+	log.Printf("PID %d: %s -> READY", proc.pcb.PID, previousState)
 	if k.exec != nil && k.cfg.SchedulingAlgorithm == "SRT" {
 		go k.interrupt(ctx, k.dispatchID, k.dispatchAccepted)
 	}
 }
 
-func (k *Kernel) interrupt(ctx context.Context, id uint64, dispatchAccepted <-chan struct{}) {
-	timeout, cancel := context.WithTimeout(ctx, dispatchTimeout)
+func (k *Kernel) interrupt(ctx context.Context, dispatchID uint64, dispatchAccepted <-chan struct{}) {
+	interruptCtx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
 	// A READY arrival can race the dispatch HTTP request.
 	select {
 	case <-dispatchAccepted:
-	case <-timeout.Done():
+	case <-interruptCtx.Done():
 		return
 	}
-	if err := k.cpu.Interrupt(timeout, api.InterruptRequest{DispatchID: id}); err != nil {
-		log.Printf("interrupt dispatch %d: %v", id, err)
+	if err := k.cpu.Interrupt(interruptCtx, api.InterruptRequest{DispatchID: dispatchID}); err != nil {
+		log.Printf("interrupt dispatch %d: %v", dispatchID, err)
 	}
 }
 
 func (k *Kernel) dispatch(ctx context.Context, req api.DispatchRequest, dispatchAccepted chan<- struct{}) {
-	timeout, cancel := context.WithTimeout(ctx, dispatchTimeout)
+	dispatchCtx, cancel := context.WithTimeout(ctx, dispatchTimeout)
 	defer cancel()
-	if err := k.cpu.Dispatch(timeout, req); err != nil {
+	if err := k.cpu.Dispatch(dispatchCtx, req); err != nil {
 		select {
 		case k.events <- dispatchFailed{id: req.DispatchID, err: err}:
 		case <-ctx.Done():
@@ -150,24 +150,24 @@ func (k *Kernel) onCPUFinished(result cpuFinished) {
 	if k.exec == nil || result.DispatchID != k.dispatchID || result.PCB.PID != k.exec.pcb.PID {
 		return
 	}
-	p := k.exec
-	p.pcb = result.PCB
-	p.executedMS += result.ExecutedMS
+	running := k.exec
+	running.pcb = result.PCB
+	running.executedMS += result.ExecutedMS
 	switch result.Reason {
 	case api.StopExit:
 		k.finish(http.StatusNoContent, nil)
 	case api.StopPreempted:
 		k.exec = nil
-		k.readyQueue = append(k.readyQueue, *p)
-		log.Printf("PID %d: EXEC -> READY (preempted)", p.pcb.PID)
+		k.readyQueue = append(k.readyQueue, *running)
+		log.Printf("PID %d: EXEC -> READY (preempted)", running.pcb.PID)
 	case api.StopIO:
 		k.exec = nil
-		p.estimateMS = k.cfg.Alpha*float64(p.executedMS) + (1-k.cfg.Alpha)*p.estimateMS
-		p.executedMS = 0
+		running.estimateMS = k.cfg.Alpha*float64(running.executedMS) + (1-k.cfg.Alpha)*running.estimateMS
+		running.executedMS = 0
 		// TODO: Suspend processes that exceed the blocked timeout and readmit them after I/O completes.
-		duration := time.Duration(result.IODurationMS) * time.Millisecond
-		k.blockedQueue = append(k.blockedQueue, blockedProcess{*p, duration})
-		log.Printf("PID %d: EXEC -> BLOCKED (%s)", p.pcb.PID, duration)
+		ioDuration := time.Duration(result.IODurationMS) * time.Millisecond
+		k.blockedQueue = append(k.blockedQueue, blockedProcess{*running, ioDuration})
+		log.Printf("PID %d: EXEC -> BLOCKED (%s)", running.pcb.PID, ioDuration)
 		// Only the head is ever sent, so the one-slot channel cannot fill up.
 		if len(k.blockedQueue) == 1 {
 			k.startIO()
@@ -186,9 +186,9 @@ func (k *Kernel) onIOFinished(ctx context.Context, e ioFinished) {
 	if len(k.blockedQueue) == 0 || k.blockedQueue[0].process.pcb.PID != e.pid {
 		return
 	}
-	p := k.blockedQueue[0].process
+	unblocked := k.blockedQueue[0].process
 	k.blockedQueue = slices.Delete(k.blockedQueue, 0, 1)
-	k.makeReady(ctx, p, "BLOCKED")
+	k.makeReady(ctx, unblocked, "BLOCKED")
 	if len(k.blockedQueue) > 0 {
 		k.startIO()
 	}
@@ -222,13 +222,13 @@ func (k *Kernel) runIODevice(ctx context.Context) {
 
 func (k *Kernel) finish(status int, err error) {
 	// TODO: Have Memoria release the process's frames and swap file before freeing its slot and replying.
-	p := k.exec
+	exiting := k.exec
 	k.exec = nil
 	if err != nil {
-		log.Printf("PID %d: EXEC -> EXIT (PC=%d): %v", p.pcb.PID, p.pcb.PC, err)
-		err = fmt.Errorf("PID %d: %w", p.pcb.PID, err)
+		log.Printf("PID %d: EXEC -> EXIT (PC=%d): %v", exiting.pcb.PID, exiting.pcb.PC, err)
+		err = fmt.Errorf("PID %d: %w", exiting.pcb.PID, err)
 	} else {
-		log.Printf("PID %d: EXEC -> EXIT (PC=%d)", p.pcb.PID, p.pcb.PC)
+		log.Printf("PID %d: EXEC -> EXIT (PC=%d)", exiting.pcb.PID, exiting.pcb.PC)
 	}
-	p.reply <- submissionResult{status: status, err: err}
+	exiting.reply <- submissionResult{status: status, err: err}
 }

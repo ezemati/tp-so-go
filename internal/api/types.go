@@ -47,12 +47,12 @@ func (i *Instruction) UnmarshalJSON(data []byte) error {
 	if wire.Args != nil {
 		instruction.Args = make([]uint32, len(wire.Args))
 	}
-	for n, arg := range wire.Args {
+	for argIndex, arg := range wire.Args {
 		// Decoding directly to uint32 would silently turn null into zero.
 		if arg == nil {
-			return fmt.Errorf("%s operand %d must be an unsigned integer", wire.Op, n+1)
+			return fmt.Errorf("%s operand %d must be an unsigned integer", wire.Op, argIndex+1)
 		}
-		instruction.Args[n] = *arg
+		instruction.Args[argIndex] = *arg
 	}
 	*i = instruction
 	return nil

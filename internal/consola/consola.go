@@ -20,8 +20,8 @@ func Run(ctx context.Context, cfg Config, args []string) error {
 		return fmt.Errorf("usage: consola <program-file> <size>")
 	}
 	path := args[0]
-	size, err := strconv.ParseUint(args[1], 10, 32)
-	if err != nil || size == 0 {
+	processSize, err := strconv.ParseUint(args[1], 10, 32)
+	if err != nil || processSize == 0 {
 		return fmt.Errorf("invalid process size %q: expected a positive 32-bit unsigned integer", args[1])
 	}
 	file, err := os.Open(path)
@@ -33,7 +33,7 @@ func Run(ctx context.Context, cfg Config, args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	program := api.Submission{Size: uint32(size), Instructions: instructions}
+	program := api.Submission{Size: uint32(processSize), Instructions: instructions}
 	if err := program.Validate(); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
@@ -43,19 +43,19 @@ func Run(ctx context.Context, cfg Config, args []string) error {
 func parseProgram(r io.Reader) ([]api.Instruction, error) {
 	var instructions []api.Instruction
 	scanner := bufio.NewScanner(r)
-	for line := 1; scanner.Scan(); line++ {
+	for lineNumber := 1; scanner.Scan(); lineNumber++ {
 		text := strings.TrimSpace(scanner.Text())
 		if text == "" || strings.HasPrefix(text, "//") {
 			continue
 		}
-		instruction, count, err := parseInstruction(strings.Fields(text))
+		instruction, repeatCount, err := parseInstruction(strings.Fields(text))
 		if err != nil {
-			return nil, fmt.Errorf("line %d: %w", line, err)
+			return nil, fmt.Errorf("line %d: %w", lineNumber, err)
 		}
-		if count > uint32(maxInstructions-len(instructions)) {
-			return nil, fmt.Errorf("line %d: program exceeds %d expanded instructions", line, maxInstructions)
+		if repeatCount > uint32(maxInstructions-len(instructions)) {
+			return nil, fmt.Errorf("line %d: program exceeds %d expanded instructions", lineNumber, maxInstructions)
 		}
-		for range count {
+		for range repeatCount {
 			instructions = append(instructions, instruction)
 		}
 	}

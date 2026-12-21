@@ -13,7 +13,7 @@ import (
 	"github.com/ezemati/tp-so-go/internal/api"
 )
 
-func newTestCPU(t *testing.T, delayMS int) (*api.CPUClient, <-chan api.DispatchResult) {
+func newTestCPU(t *testing.T, cfg Config) (*api.CPUClient, <-chan api.DispatchResult) {
 	t.Helper()
 	finished := make(chan api.DispatchResult, 2)
 	kernel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +27,8 @@ func newTestCPU(t *testing.T, delayMS int) (*api.CPUClient, <-chan api.DispatchR
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(kernel.Close)
-	cpu := New(t.Context(), Config{KernelURL: kernel.URL, NoopDelayMS: delayMS})
+	cfg.KernelURL = kernel.URL
+	cpu := New(t.Context(), cfg)
 	server := httptest.NewServer(cpu.Routes())
 	t.Cleanup(server.Close)
 	return api.NewCPUClient(server.URL), finished
@@ -55,17 +56,17 @@ func TestExitClearsProcessState(t *testing.T) {
 	}))
 	defer kernel.Close()
 	cpu := New(t.Context(), Config{KernelURL: kernel.URL})
-	cpu.state.TLB[3] = 7
+	cpu.TLB[3] = 7
 	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{{Op: api.OpExit}}}
 	cpu.onDispatch(t.Context(), processDispatched{DispatchID: 1, PCB: pcb})
 
-	if cpu.state.Current != nil || len(cpu.state.TLB) != 0 {
-		t.Fatalf("process state retained after EXIT: %+v", cpu.state)
+	if cpu.Current != nil || len(cpu.TLB) != 0 {
+		t.Fatalf("process state retained after EXIT: %+v", cpu.State)
 	}
 }
 
 func TestDispatchYieldsOnIO(t *testing.T) {
-	client, finished := newTestCPU(t, 10)
+	client, finished := newTestCPU(t, Config{NoopDelayMS: 10})
 	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{
 		{Op: api.OpNoOp}, {Op: api.OpIO, Args: []uint32{5000}}, {Op: api.OpExit},
 	}}
@@ -77,7 +78,7 @@ func TestDispatchYieldsOnIO(t *testing.T) {
 }
 
 func TestDispatchAndInterrupt(t *testing.T) {
-	client, finished := newTestCPU(t, 100)
+	client, finished := newTestCPU(t, Config{NoopDelayMS: 100})
 	pcb := api.PCB{
 		PID: 7, Size: 64, PageTable: 3, PC: 1,
 		Instructions: []api.Instruction{
@@ -152,7 +153,7 @@ func TestDispatchRejectsInvalidPrograms(t *testing.T) {
 }
 
 func TestUnsupportedInstructionReportsFailure(t *testing.T) {
-	client, finished := newTestCPU(t, 0)
+	client, finished := newTestCPU(t, Config{})
 	// All known opcodes pass validation. Execution stops at the first unsupported one.
 	pcb := api.PCB{PID: 1, Instructions: []api.Instruction{
 		{Op: api.OpNoOp}, {Op: api.OpRead}, {Op: api.OpWrite},

@@ -16,17 +16,17 @@ func Load(module string) (map[string]string, error) {
 		return nil, err
 	}
 
-	var values map[string]json.RawMessage
-	if err := json.Unmarshal(data, &values); err != nil {
+	var rawSettings map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawSettings); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 
-	settings := make(map[string]string, len(values))
-	for key, raw := range values {
+	settings := make(map[string]string, len(rawSettings))
+	for key, rawValue := range rawSettings {
 		var value string
-		if err := json.Unmarshal(raw, &value); err != nil {
+		if err := json.Unmarshal(rawValue, &value); err != nil {
 			var number json.Number
-			if err := json.Unmarshal(raw, &number); err != nil {
+			if err := json.Unmarshal(rawValue, &number); err != nil {
 				return nil, fmt.Errorf("decode %s: %s must be a string or number: %w", path, key, err)
 			}
 			value = number.String()

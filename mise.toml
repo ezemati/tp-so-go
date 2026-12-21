@@ -60,3 +60,23 @@ run = "go test ./cmd/memoria/... ./internal/memoria/..."
 [tasks.test]
 description = "Test all packages"
 run = "go test ./..."
+
+[tasks."test:race"]
+description = "Test all packages with the race detector"
+run = "go test -race ./..."
+
+[tasks."test:cover"]
+description = "Test all packages with coverage reporting"
+run = "go test -cover ./..."
+
+[tasks.format]
+description = "Format all Go packages"
+run = "go fmt ./..."
+
+[tasks.vet]
+description = "Check all Go packages for likely mistakes"
+run = "go vet ./..."
+
+[tasks.tidy]
+description = "Tidy Go module dependencies"
+run = "go mod tidy"

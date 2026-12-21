@@ -16,7 +16,7 @@ type CPU struct {
 	kernel *api.KernelClient
 	events chan CPUEvent
 	busy   atomic.Bool
-	state  State
+	State
 }
 
 func New(ctx context.Context, cfg Config) *CPU {
@@ -24,7 +24,7 @@ func New(ctx context.Context, cfg Config) *CPU {
 		cfg:    cfg,
 		kernel: api.NewKernelClient(cfg.KernelURL),
 		events: make(chan CPUEvent, 100),
-		state:  State{TLB: make(map[uint32]uint32)},
+		State:  State{TLB: make(map[uint32]uint32)},
 	}
 	go c.run(ctx)
 	return c
@@ -55,12 +55,12 @@ func (c *CPU) run(ctx context.Context) {
 
 func (c *CPU) onDispatch(ctx context.Context, e processDispatched) {
 	result := api.DispatchResult{DispatchID: e.DispatchID, PCB: e.PCB}
-	c.state.Current = &result
-	start := time.Now()
+	c.Current = &result
+	burstStart := time.Now()
 	var err error
 	result.Reason, err = c.execute()
-	result.ExecutedMS = time.Since(start).Milliseconds()
-	c.state.Reset()
+	result.ExecutedMS = time.Since(burstStart).Milliseconds()
+	c.Reset()
 	c.busy.Store(false)
 	if err != nil {
 		log.Printf("PID %d: dispatch %d: %v", result.PCB.PID, result.DispatchID, err)
@@ -70,17 +70,17 @@ func (c *CPU) onDispatch(ctx context.Context, e processDispatched) {
 }
 
 func (c *CPU) execute() (api.StopReason, error) {
-	current := c.state.Current
+	current := c.Current
 	pcb := &current.PCB
 	log.Printf("PID %d: EXEC (PC=%d)", pcb.PID, pcb.PC)
 	for {
-		op := pcb.Instructions[pcb.PC].Op
-		switch op {
+		instruction := pcb.Instructions[pcb.PC]
+		switch instruction.Op {
 		case api.OpExit:
 			pcb.PC++
 			return api.StopExit, nil
 		case api.OpIO:
-			current.IODurationMS = pcb.Instructions[pcb.PC].Args[0]
+			current.IODurationMS = instruction.Args[0]
 			pcb.PC++
 			return api.StopIO, nil
 		case api.OpNoOp:
@@ -89,7 +89,7 @@ func (c *CPU) execute() (api.StopReason, error) {
 		default:
 			// TODO: Translate logical addresses and execute READ, WRITE, and COPY through Memoria.
 			// TODO: Apply FIFO/LRU TLB replacement and invalidate stale mappings on frame reuse.
-			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", op, pcb.PC)
+			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", instruction.Op, pcb.PC)
 		}
 		// While busy, only interrupts can enter the queue. Check all pending
 		// requests so a stale ID cannot delay preemption by an instruction.
@@ -102,9 +102,9 @@ func (c *CPU) execute() (api.StopReason, error) {
 }
 
 func (c *CPU) reportCompletion(ctx context.Context, result api.DispatchResult) {
-	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
-		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := c.kernel.CPUFinished(timeout, result)
+	for retryDelay := 100 * time.Millisecond; ; retryDelay = min(2*retryDelay, 5*time.Second) {
+		reportCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := c.kernel.CPUFinished(reportCtx, result)
 		cancel()
 		if err == nil || ctx.Err() != nil {
 			return
@@ -113,11 +113,11 @@ func (c *CPU) reportCompletion(ctx context.Context, result api.DispatchResult) {
 			log.Printf("PID %d: report dispatch %d: %v", result.PCB.PID, result.DispatchID, err)
 			return
 		}
-		log.Printf("PID %d: report dispatch %d: %v; retrying in %s", result.PCB.PID, result.DispatchID, err, delay)
+		log.Printf("PID %d: report dispatch %d: %v; retrying in %s", result.PCB.PID, result.DispatchID, err, retryDelay)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-time.After(retryDelay):
 		}
 	}
 }

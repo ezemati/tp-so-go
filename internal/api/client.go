@@ -18,16 +18,16 @@ type httpError struct {
 }
 
 func IsRetryable(err error) bool {
-	var resp httpError
-	if errors.As(err, &resp) {
-		switch resp.status {
+	var httpErr httpError
+	if errors.As(err, &httpErr) {
+		switch httpErr.status {
 		case 408, 429, 500, 502, 503, 504:
 			return true
 		}
 		return false
 	}
-	var op *net.OpError
-	return errors.As(err, &op) || errors.Is(err, context.DeadlineExceeded) ||
+	var networkErr *net.OpError
+	return errors.As(err, &networkErr) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
