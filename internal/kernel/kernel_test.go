@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,18 +17,58 @@ import (
 	"github.com/ezemati/tp-so-go/internal/memoria"
 )
 
-func TestLostAllocationResponse(t *testing.T) {
+func TestStalledMemoryLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	swapDir := t.TempDir()
-	memory, err := memoria.New(ctx, memoria.Config{
-		MemorySizeBytes: 64, PageSizeBytes: 64, EntriesPerTable: 1,
+	var releaseAttempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Consume the body so the server notices when the client cancels.
+		var body json.RawMessage
+		if !api.DecodeRequest(r, &body) {
+			t.Error("invalid memory request")
+			return
+		}
+		if r.URL.Path == "/release" && releaseAttempts.Add(1) == 2 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
+	}))
+	t.Cleanup(server.Close)
+	k := &Kernel{
+		cfg:           Config{MultiprogrammingDegree: 1},
+		memoria:       api.NewMemoriaClient(server.URL),
+		memoryTimeout: 100 * time.Millisecond,
+		events:        make(chan KernelEvent, 4),
+	}
+	go k.run(ctx)
+	reply := make(chan submissionResult, 1)
+	k.events <- programSubmitted{program: api.Submission{Size: 8}, reply: reply}
+	if result := receive(t, ctx, reply); result.status != http.StatusBadGateway || releaseAttempts.Load() != 2 {
+		t.Fatalf("expected allocation failure after a release retry, got %+v", result)
+	}
+}
+
+func testMemoryRoutes(t *testing.T, swapDir string) http.Handler {
+	t.Helper()
+	memory, err := memoria.New(t.Context(), memoria.Config{
+		MemorySizeBytes: 64, PageSizeBytes: 64, EntriesPerTable: 4,
 		FramesPerProcess: 1, SwapPath: swapDir,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes := memory.Routes()
+	return memory.Routes()
+}
+
+func TestLostAllocationResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	swapDir := t.TempDir()
+	routes := testMemoryRoutes(t, swapDir)
 	memoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/allocate" {
 			allocationResponse := httptest.NewRecorder()
@@ -67,7 +108,7 @@ func stubMemoria(t *testing.T, release func(api.PID)) string {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /allocate", func(w http.ResponseWriter, r *http.Request) {
 		var req api.Allocation
-		if !decodeRequest(r, &req) {
+		if !api.DecodeRequest(r, &req) {
 			t.Error("invalid allocation request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -76,7 +117,7 @@ func stubMemoria(t *testing.T, release func(api.PID)) string {
 	})
 	mux.HandleFunc("POST /release", func(w http.ResponseWriter, r *http.Request) {
 		var pid api.PID
-		if !decodeRequest(r, &pid) {
+		if !api.DecodeRequest(r, &pid) {
 			t.Error("invalid release request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -277,7 +318,7 @@ func TestSubmitWaitsForMatchingCompletion(t *testing.T) {
 		}
 		return http.StatusAccepted
 	})
-	client := newTestKernelClient(t, ctx, cpuURL)
+	client := newTestKernelClient(t, ctx, cpuURL, t.TempDir())
 
 	firstReply := submitAsync(ctx, client, 64)
 	firstRun := receive(t, ctx, dispatches)
@@ -316,13 +357,17 @@ func TestDispatchFailureReleasesSlot(t *testing.T) {
 		}
 		return http.StatusAccepted
 	})
-	client := newTestKernelClient(t, ctx, cpuURL)
+	swapDir := t.TempDir()
+	client := newTestKernelClient(t, ctx, cpuURL, swapDir)
 
 	firstReply := submitAsync(ctx, client, 64)
 	if err := receive(t, ctx, firstReply); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
 		t.Fatalf("first submission should report dispatch failure, got %v", err)
 	}
 	receive(t, ctx, dispatches) // Discard the rejected dispatch.
+	if files, err := os.ReadDir(swapDir); err != nil || len(files) != 0 {
+		t.Fatalf("swap after failed dispatch: %v %v", files, err)
+	}
 	secondReply := submitAsync(ctx, client, 128)
 	req := receive(t, ctx, dispatches)
 	req.PCB.PC++
@@ -351,9 +396,12 @@ func stubCPU(t *testing.T, status func(api.DispatchRequest) int) (string, <-chan
 	return server.URL, dispatches
 }
 
-func newTestKernelClient(t *testing.T, ctx context.Context, cpuURL string) *api.KernelClient {
+func newTestKernelClient(t *testing.T, ctx context.Context, cpuURL, swapDir string) *api.KernelClient {
 	t.Helper()
-	server := httptest.NewServer(New(ctx, Config{CPUURL: cpuURL, MemoriaURL: stubMemoria(t, nil), MultiprogrammingDegree: 1}).Routes())
+	memoryServer := httptest.NewServer(testMemoryRoutes(t, swapDir))
+	t.Cleanup(memoryServer.Close)
+	kernel := New(ctx, Config{CPUURL: cpuURL, MemoriaURL: memoryServer.URL, MultiprogrammingDegree: 1})
+	server := httptest.NewServer(kernel.Routes())
 	t.Cleanup(server.Close)
 	return api.NewKernelClient(server.URL)
 }

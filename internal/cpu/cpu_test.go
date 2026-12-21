@@ -137,7 +137,15 @@ func TestCompletionRetries(t *testing.T) {
 }
 
 func TestDispatchRejectsInvalidPrograms(t *testing.T) {
-	server := httptest.NewServer(New(t.Context(), Config{}).Routes())
+	routes := New(t.Context(), Config{}).Routes()
+	body := strings.NewReader(`{"dispatch_id":1,"pcb":{"pid":1,"instructions":[{"op":"EXIT"}]}} {}`)
+	response := httptest.NewRecorder()
+	routes.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/dispatch", body))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("dispatch with trailing JSON: got %d, want 400", response.Code)
+	}
+
+	server := httptest.NewServer(routes)
 	defer server.Close()
 	client := api.NewCPUClient(server.URL)
 	for _, pcb := range []api.PCB{
@@ -168,15 +176,15 @@ func TestMemoryInstructions(t *testing.T) {
 	memoryServer := httptest.NewServer(memory.Routes())
 	defer memoryServer.Close()
 	memoryClient := api.NewMemoriaClient(memoryServer.URL)
-	rootTableID, err := memoryClient.Allocate(ctx, 1, 260)
+	rootTableID, err := memoryClient.Allocate(ctx, 1, 328)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cpuClient, finished := newTestCPU(t, Config{MemoriaURL: memoryServer.URL})
-	pcb := api.PCB{PID: 1, Size: 260, PageTable: rootTableID, Instructions: []api.Instruction{
-		{Op: api.OpWrite, Args: []uint32{0, 42}},
-		{Op: api.OpCopy, Args: []uint32{256, 0}},
-		{Op: api.OpRead, Args: []uint32{256}},
+	pcb := api.PCB{PID: 1, Size: 328, PageTable: rootTableID, Instructions: []api.Instruction{
+		{Op: api.OpWrite, Args: []uint32{8, 0xfedcba98}},
+		{Op: api.OpCopy, Args: []uint32{324, 8}},
+		{Op: api.OpRead, Args: []uint32{324}},
 		{Op: api.OpExit},
 	}}
 	if err := cpuClient.Dispatch(ctx, api.DispatchRequest{DispatchID: 1, PCB: pcb}); err != nil {
@@ -185,22 +193,22 @@ func TestMemoryInstructions(t *testing.T) {
 	pcb.PC = 4
 	checkResult(t, finished, api.DispatchResult{DispatchID: 1, PCB: pcb, Reason: api.StopExit})
 
-	// Address 256 is the first word in the second table.
+	// Address 324 is page 5 (table 1, entry 1), byte offset 4.
 	secondLevelID, err := memoryClient.SecondLevel(ctx, 1, rootTableID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	frameIndex, err := memoryClient.Frame(ctx, 1, secondLevelID, 0)
+	frameIndex, err := memoryClient.Frame(ctx, 1, secondLevelID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := memoryClient.Read(ctx, 1, frameIndex*64); err != nil || got != 42 {
-		t.Fatalf("destination: %d %v", got, err)
+	if got, err := memoryClient.Read(ctx, 1, frameIndex*64+4); err != nil || got != 0xfedcba98 {
+		t.Fatalf("destination: %#x %v", got, err)
 	}
 
 	// A word may not cross a page boundary, the process end, or wrap around.
 	pcb.PC = 2
-	for i, address := range []uint32{61, 257, ^uint32(0)} {
+	for i, address := range []uint32{61, 325, ^uint32(0)} {
 		pcb.Instructions[2].Args[0] = address
 		dispatchID := uint64(i + 2)
 		if err := cpuClient.Dispatch(ctx, api.DispatchRequest{DispatchID: dispatchID, PCB: pcb}); err != nil {

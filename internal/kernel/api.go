@@ -1,8 +1,6 @@
 package kernel
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
 
 	"github.com/ezemati/tp-so-go/internal/api"
@@ -17,7 +15,7 @@ func (k *Kernel) Routes() http.Handler {
 
 func (k *Kernel) handleCPUFinished(w http.ResponseWriter, r *http.Request) {
 	var result api.DispatchResult
-	if !decodeRequest(r, &result) || result.DispatchID == 0 || result.PCB.PID == 0 || result.ExecutedMS < 0 {
+	if !api.DecodeRequest(r, &result) || result.DispatchID == 0 || result.PCB.PID == 0 || result.ExecutedMS < 0 {
 		http.Error(w, "invalid dispatch result", http.StatusBadRequest)
 		return
 	}
@@ -37,11 +35,6 @@ func (k *Kernel) handleCPUFinished(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func decodeRequest(r *http.Request, value any) bool {
-	decoder := json.NewDecoder(r.Body)
-	return decoder.Decode(value) == nil && decoder.Decode(new(json.RawMessage)) == io.EOF
-}
-
 type submissionResult struct {
 	status int
 	err    error
@@ -49,7 +42,7 @@ type submissionResult struct {
 
 func (k *Kernel) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	var program api.Submission
-	if !decodeRequest(r, &program) {
+	if !api.DecodeRequest(r, &program) {
 		http.Error(w, "invalid submission", http.StatusBadRequest)
 		return
 	}

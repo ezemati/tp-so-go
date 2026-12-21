@@ -2,9 +2,11 @@ package memoria
 
 import (
 	"encoding/binary"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ezemati/tp-so-go/internal/api"
@@ -22,6 +24,27 @@ func newTestMemoria(t *testing.T, swapDir string, frameCount int) *api.MemoriaCl
 	server := httptest.NewServer(memory.Routes())
 	t.Cleanup(server.Close)
 	return api.NewMemoriaClient(server.URL)
+}
+
+func TestRejectsTrailingJSONBeforeAllocation(t *testing.T) {
+	swapDir := t.TempDir()
+	memory, err := New(t.Context(), Config{
+		MemorySizeBytes: 8, PageSizeBytes: 8, EntriesPerTable: 1,
+		FramesPerProcess: 1, SwapPath: swapDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.NewReader(`{"pid":1,"size":8} {}`)
+	req := httptest.NewRequest(http.MethodPost, "/allocate", body)
+	response := httptest.NewRecorder()
+	memory.Routes().ServeHTTP(response, req)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", response.Code)
+	}
+	if files, err := os.ReadDir(swapDir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected swap after malformed request: %v %v", files, err)
+	}
 }
 
 func TestDemandPagingAndFrameLimit(t *testing.T) {
@@ -98,6 +121,9 @@ func TestIsolationAndFrameReuse(t *testing.T) {
 		return secondLevelID
 	}
 	pid1Table, pid2Table := allocate(1), allocate(2)
+	if _, err := client.Frame(ctx, 2, pid1Table, 0); err == nil {
+		t.Fatal("accepted another process's second-level table")
+	}
 	frameIndex, err := client.Frame(ctx, 1, pid1Table, 0)
 	if err != nil {
 		t.Fatal(err)

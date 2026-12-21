@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,10 +15,11 @@ import (
 )
 
 type State struct {
-	cfg       Config
-	ram       []byte
-	frames    []frame
-	processes map[api.PID]*process
+	cfg         Config
+	ram         []byte
+	frames      []frame
+	processes   map[api.PID]*process
+	lastTableID uint32
 }
 
 type frame struct {
@@ -26,10 +28,11 @@ type frame struct {
 }
 
 type process struct {
-	size     int
-	swap     string
-	tables   []map[uint32]uint32 // second-level entry -> resident frame
-	resident int
+	rootTableID uint32
+	size        int
+	swap        string
+	tables      []map[uint32]uint32 // second-level entry -> resident frame
+	resident    int
 }
 
 func (s *State) allocate(req api.Allocation) (uint32, error) {
@@ -39,18 +42,27 @@ func (s *State) allocate(req api.Allocation) (uint32, error) {
 	if req.PID == 0 || s.processes[req.PID] != nil || processSize == 0 || tableCount > s.cfg.EntriesPerTable {
 		return 0, fmt.Errorf("invalid allocation for PID %d, size %d", req.PID, processSize)
 	}
+	// Reserve consecutive IDs: the root followed by its second-level tables.
+	if uint64(s.lastTableID)+1+uint64(tableCount) > math.MaxUint32 {
+		return 0, fmt.Errorf("no page table IDs available")
+	}
 	swapPath := filepath.Join(s.cfg.SwapPath, fmt.Sprintf("%d.swap", req.PID))
 	if err := createSwap(swapPath, processSize); err != nil {
 		return 0, err
 	}
-	newProcess := &process{size: processSize, swap: swapPath, tables: make([]map[uint32]uint32, tableCount)}
+	newProcess := &process{
+		rootTableID: s.lastTableID + 1,
+		size:        processSize,
+		swap:        swapPath,
+		tables:      make([]map[uint32]uint32, tableCount),
+	}
 	for i := range newProcess.tables {
 		newProcess.tables[i] = make(map[uint32]uint32)
 	}
+	s.lastTableID = newProcess.rootTableID + uint32(tableCount)
 	s.processes[req.PID] = newProcess
 	log.Printf("PID %d: allocated %d pages", req.PID, pageCount)
-	// As in KISS, the PID identifies the first-level table.
-	return uint32(req.PID), nil
+	return newProcess.rootTableID, nil
 }
 
 // Replace any swap left by a previous run only after the new file is ready.
@@ -89,22 +101,26 @@ func (s *State) release(pid api.PID) error {
 
 func (s *State) secondLevel(req api.TableLookup) (uint32, error) {
 	proc := s.processes[req.PID]
-	if proc == nil || req.Table != uint32(req.PID) || int(req.Entry) >= len(proc.tables) {
+	if proc == nil || req.Table != proc.rootTableID || int(req.Entry) >= len(proc.tables) {
 		return 0, fmt.Errorf("invalid first-level lookup")
 	}
-	return req.Entry, nil // Second-level IDs are local to this process.
+	return proc.rootTableID + 1 + req.Entry, nil
 }
 
 func (s *State) lookupFrame(req api.TableLookup) (uint32, error) {
 	proc := s.processes[req.PID]
-	if proc == nil || int(req.Table) >= len(proc.tables) || int(req.Entry) >= s.cfg.EntriesPerTable {
+	if proc == nil {
+		return 0, fmt.Errorf("unknown PID %d", req.PID)
+	}
+	tableIndex := int(req.Table) - int(proc.rootTableID) - 1
+	if tableIndex < 0 || tableIndex >= len(proc.tables) || int(req.Entry) >= s.cfg.EntriesPerTable {
 		return 0, fmt.Errorf("invalid second-level lookup")
 	}
-	table := proc.tables[req.Table]
+	table := proc.tables[tableIndex]
 	if frameIndex, resident := table[req.Entry]; resident {
 		return frameIndex, nil
 	}
-	pageNumber := int(req.Table)*s.cfg.EntriesPerTable + int(req.Entry)
+	pageNumber := tableIndex*s.cfg.EntriesPerTable + int(req.Entry)
 	pageSize := s.cfg.PageSizeBytes
 	if pageNumber > (proc.size-1)/pageSize {
 		return 0, fmt.Errorf("page outside process")
@@ -125,10 +141,11 @@ func (s *State) lookupFrame(req api.TableLookup) (uint32, error) {
 	frameBytes := s.ram[freeFrame*pageSize : (freeFrame+1)*pageSize]
 	clear(frameBytes)
 	swapOffset := pageNumber * pageSize
-	if _, err := swapFile.ReadAt(frameBytes[:min(pageSize, proc.size-swapOffset)], int64(swapOffset)); err != nil {
+	validBytes := min(pageSize, proc.size-swapOffset)
+	if _, err := swapFile.ReadAt(frameBytes[:validBytes], int64(swapOffset)); err != nil {
 		return 0, err
 	}
-	s.frames[freeFrame] = frame{req.PID, pageNumber}
+	s.frames[freeFrame] = frame{pid: req.PID, page: pageNumber}
 	table[req.Entry] = uint32(freeFrame)
 	proc.resident++
 	log.Printf("PID %d: page %d -> frame %d", req.PID, pageNumber, freeFrame)

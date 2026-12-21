@@ -23,7 +23,7 @@ func (m *Memoria) Routes() http.Handler {
 
 func (m *Memoria) handleParameters(w http.ResponseWriter, r *http.Request) {
 	var req struct{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -37,7 +37,7 @@ func (m *Memoria) handleParameters(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleAllocate(w http.ResponseWriter, r *http.Request) {
 	var req api.Allocation
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -49,7 +49,7 @@ func (m *Memoria) handleAllocate(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleRelease(w http.ResponseWriter, r *http.Request) {
 	var pid api.PID
-	if err := json.NewDecoder(r.Body).Decode(&pid); err != nil {
+	if !api.DecodeRequest(r, &pid) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -61,7 +61,7 @@ func (m *Memoria) handleRelease(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleSecondLevel(w http.ResponseWriter, r *http.Request) {
 	var req api.TableLookup
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -73,7 +73,7 @@ func (m *Memoria) handleSecondLevel(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleFrame(w http.ResponseWriter, r *http.Request) {
 	var req api.TableLookup
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -85,7 +85,7 @@ func (m *Memoria) handleFrame(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleRead(w http.ResponseWriter, r *http.Request) {
 	var req api.MemoryAccess
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -97,7 +97,7 @@ func (m *Memoria) handleRead(w http.ResponseWriter, r *http.Request) {
 
 func (m *Memoria) handleWrite(w http.ResponseWriter, r *http.Request) {
 	var req api.MemoryAccess
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !api.DecodeRequest(r, &req) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}

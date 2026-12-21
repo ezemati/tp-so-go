@@ -17,23 +17,25 @@ const eventQueueCapacity = 64
 const dispatchTimeout = 5 * time.Second
 
 type Kernel struct {
-	cfg        Config
-	cpu        *api.CPUClient
-	memoria    *api.MemoriaClient
-	events     chan KernelEvent
-	done       <-chan struct{}
-	ioRequests chan ioRequest
+	cfg           Config
+	cpu           *api.CPUClient
+	memoria       *api.MemoriaClient
+	memoryTimeout time.Duration
+	events        chan KernelEvent
+	done          <-chan struct{}
+	ioRequests    chan ioRequest
 	State
 }
 
 func New(ctx context.Context, cfg Config) *Kernel {
 	k := &Kernel{
-		cfg:        cfg,
-		cpu:        api.NewCPUClient(cfg.CPUURL),
-		memoria:    api.NewMemoriaClient(cfg.MemoriaURL),
-		events:     make(chan KernelEvent, eventQueueCapacity),
-		done:       ctx.Done(),
-		ioRequests: make(chan ioRequest, 1),
+		cfg:           cfg,
+		cpu:           api.NewCPUClient(cfg.CPUURL),
+		memoria:       api.NewMemoriaClient(cfg.MemoriaURL),
+		memoryTimeout: 30 * time.Second,
+		events:        make(chan KernelEvent, eventQueueCapacity),
+		done:          ctx.Done(),
+		ioRequests:    make(chan ioRequest, 1),
 	}
 	go k.runIODevice(ctx)
 	go k.run(ctx)
@@ -118,7 +120,9 @@ func (k *Kernel) schedule(ctx context.Context) {
 }
 
 func (k *Kernel) allocate(ctx context.Context, pcb api.PCB) {
-	rootTableID, err := k.memoria.Allocate(ctx, pcb.PID, pcb.Size)
+	allocationCtx, cancel := context.WithTimeout(ctx, k.memoryTimeout)
+	rootTableID, err := k.memoria.Allocate(allocationCtx, pcb.PID, pcb.Size)
+	cancel()
 	select {
 	case k.events <- memoryAllocated{rootTableID, err}:
 	case <-ctx.Done():
@@ -272,13 +276,11 @@ func (k *Kernel) startRelease(ctx context.Context, proc process, result submissi
 
 func (k *Kernel) release(ctx context.Context, pid api.PID, completion memoryReleased) {
 	for retryDelay := 100 * time.Millisecond; ; retryDelay = min(2*retryDelay, 5*time.Second) {
-		err := k.memoria.Release(ctx, pid)
+		attemptCtx, cancel := context.WithTimeout(ctx, k.memoryTimeout)
+		err := k.memoria.Release(attemptCtx, pid)
+		cancel()
 		if err == nil {
-			select {
-			case k.events <- completion:
-			case <-ctx.Done():
-			}
-			return
+			break
 		}
 		log.Printf("PID %d: release failed: %v; retrying in %s", pid, err, retryDelay)
 		select {
@@ -286,5 +288,9 @@ func (k *Kernel) release(ctx context.Context, pid api.PID, completion memoryRele
 			return
 		case <-time.After(retryDelay):
 		}
+	}
+	select {
+	case k.events <- completion:
+	case <-ctx.Done():
 	}
 }

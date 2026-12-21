@@ -1,7 +1,6 @@
 package cpu
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/ezemati/tp-so-go/internal/api"
@@ -16,7 +15,7 @@ func (c *CPU) Routes() http.Handler {
 
 func (c *CPU) handleDispatch(w http.ResponseWriter, r *http.Request) {
 	var req api.DispatchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DispatchID == 0 || req.PCB.PID == 0 || !validProgram(req.PCB) {
+	if !api.DecodeRequest(r, &req) || req.DispatchID == 0 || req.PCB.PID == 0 || !validProgram(req.PCB) {
 		http.Error(w, "invalid dispatch", http.StatusBadRequest)
 		return
 	}
@@ -31,7 +30,7 @@ func (c *CPU) handleDispatch(w http.ResponseWriter, r *http.Request) {
 
 func (c *CPU) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 	var req api.InterruptRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DispatchID == 0 {
+	if !api.DecodeRequest(r, &req) || req.DispatchID == 0 {
 		http.Error(w, "invalid interrupt", http.StatusBadRequest)
 		return
 	}
