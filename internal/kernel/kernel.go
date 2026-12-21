@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -18,6 +19,7 @@ const dispatchTimeout = 5 * time.Second
 type Kernel struct {
 	cfg        Config
 	cpu        *api.CPUClient
+	memoria    *api.MemoriaClient
 	events     chan KernelEvent
 	done       <-chan struct{}
 	ioRequests chan ioRequest
@@ -28,6 +30,7 @@ func New(ctx context.Context, cfg Config) *Kernel {
 	k := &Kernel{
 		cfg:        cfg,
 		cpu:        api.NewCPUClient(cfg.CPUURL),
+		memoria:    api.NewMemoriaClient(cfg.MemoriaURL),
 		events:     make(chan KernelEvent, eventQueueCapacity),
 		done:       ctx.Done(),
 		ioRequests: make(chan ioRequest, 1),
@@ -51,12 +54,17 @@ func (k *Kernel) run(ctx context.Context) {
 			case programSubmitted:
 				k.onSubmit(e)
 			case cpuFinished:
-				k.onCPUFinished(e)
+				k.onCPUFinished(ctx, e)
+			case memoryAllocated:
+				k.onMemoryAllocated(ctx, e)
+			case memoryReleased:
+				k.releasing--
+				e.reply <- e.result
 			case ioFinished:
 				k.onIOFinished(ctx, e)
 			case dispatchFailed:
 				if k.exec != nil && e.id == k.dispatchID {
-					k.finish(http.StatusBadGateway, fmt.Errorf("CPU dispatch failed: %w", e.err))
+					k.finish(ctx, http.StatusBadGateway, fmt.Errorf("CPU dispatch failed: %w", e.err))
 				}
 			default:
 				log.Printf("unhandled kernel event: %T", e)
@@ -78,17 +86,15 @@ func (k *Kernel) onSubmit(e programSubmitted) {
 }
 
 func (k *Kernel) schedule(ctx context.Context) {
-	occupiedSlots := len(k.readyQueue) + len(k.blockedQueue)
+	occupiedSlots := len(k.readyQueue) + len(k.blockedQueue) + k.releasing
 	if k.exec != nil {
 		occupiedSlots++
 	}
 	// TODO: Prefer SUSPENDED-READY processes over NEW when admitting into READY.
-	for len(k.newQueue) > 0 && occupiedSlots < k.cfg.MultiprogrammingDegree {
-		newProcess := k.newQueue[0]
-		// TODO: Allocate the page tables and swap file through Memoria before moving NEW to READY.
-		k.newQueue = slices.Delete(k.newQueue, 0, 1)
-		k.makeReady(ctx, newProcess, "NEW")
-		occupiedSlots++
+	// Admit only the head of NEW so response timing cannot reorder arrivals.
+	if !k.allocating && len(k.newQueue) > 0 && occupiedSlots < k.cfg.MultiprogrammingDegree {
+		k.allocating = true
+		go k.allocate(ctx, k.newQueue[0].pcb)
 	}
 	if k.exec != nil || len(k.readyQueue) == 0 {
 		return
@@ -109,6 +115,33 @@ func (k *Kernel) schedule(ctx context.Context) {
 	log.Printf("PID %d: READY -> EXEC (dispatch %d)", nextProcess.pcb.PID, req.DispatchID)
 	k.dispatchAccepted = make(chan struct{})
 	go k.dispatch(ctx, req, k.dispatchAccepted)
+}
+
+func (k *Kernel) allocate(ctx context.Context, pcb api.PCB) {
+	rootTableID, err := k.memoria.Allocate(ctx, pcb.PID, pcb.Size)
+	select {
+	case k.events <- memoryAllocated{rootTableID, err}:
+	case <-ctx.Done():
+	}
+}
+
+func (k *Kernel) onMemoryAllocated(ctx context.Context, e memoryAllocated) {
+	k.allocating = false
+	newProcess := k.newQueue[0]
+	k.newQueue = slices.Delete(k.newQueue, 0, 1)
+	if e.err == nil {
+		newProcess.pcb.PageTable = e.table
+		k.makeReady(ctx, newProcess, "NEW")
+		return
+	}
+
+	log.Printf("PID %d: NEW -> EXIT: %v", newProcess.pcb.PID, e.err)
+	result := submissionResult{http.StatusBadGateway, fmt.Errorf("PID %d: allocation failed: %w", newProcess.pcb.PID, e.err)}
+	if errors.Is(e.err, api.ErrAllocationUnconfirmed) {
+		k.startRelease(ctx, newProcess, result)
+	} else {
+		newProcess.reply <- result
+	}
 }
 
 func (k *Kernel) makeReady(ctx context.Context, proc process, previousState string) {
@@ -146,16 +179,16 @@ func (k *Kernel) dispatch(ctx context.Context, req api.DispatchRequest, dispatch
 	close(dispatchAccepted)
 }
 
-func (k *Kernel) onCPUFinished(result cpuFinished) {
+func (k *Kernel) onCPUFinished(ctx context.Context, result cpuFinished) {
 	if k.exec == nil || result.DispatchID != k.dispatchID || result.PCB.PID != k.exec.pcb.PID {
 		return
 	}
 	running := k.exec
-	running.pcb = result.PCB
+	running.pcb.PC = result.PCB.PC
 	running.executedMS += result.ExecutedMS
 	switch result.Reason {
 	case api.StopExit:
-		k.finish(http.StatusNoContent, nil)
+		k.finish(ctx, http.StatusNoContent, nil)
 	case api.StopPreempted:
 		k.exec = nil
 		k.readyQueue = append(k.readyQueue, *running)
@@ -173,7 +206,7 @@ func (k *Kernel) onCPUFinished(result cpuFinished) {
 			k.startIO()
 		}
 	default:
-		k.finish(http.StatusInternalServerError, fmt.Errorf("CPU stopped with reason %s", result.Reason))
+		k.finish(ctx, http.StatusInternalServerError, fmt.Errorf("CPU stopped with reason %s", result.Reason))
 	}
 }
 
@@ -220,8 +253,7 @@ func (k *Kernel) runIODevice(ctx context.Context) {
 	}
 }
 
-func (k *Kernel) finish(status int, err error) {
-	// TODO: Have Memoria release the process's frames and swap file before freeing its slot and replying.
+func (k *Kernel) finish(ctx context.Context, status int, err error) {
 	exiting := k.exec
 	k.exec = nil
 	if err != nil {
@@ -230,5 +262,29 @@ func (k *Kernel) finish(status int, err error) {
 	} else {
 		log.Printf("PID %d: EXEC -> EXIT (PC=%d)", exiting.pcb.PID, exiting.pcb.PC)
 	}
-	exiting.reply <- submissionResult{status: status, err: err}
+	k.startRelease(ctx, *exiting, submissionResult{status, err})
+}
+
+func (k *Kernel) startRelease(ctx context.Context, proc process, result submissionResult) {
+	k.releasing++
+	go k.release(ctx, proc.pcb.PID, memoryReleased{proc.reply, result})
+}
+
+func (k *Kernel) release(ctx context.Context, pid api.PID, completion memoryReleased) {
+	for retryDelay := 100 * time.Millisecond; ; retryDelay = min(2*retryDelay, 5*time.Second) {
+		err := k.memoria.Release(ctx, pid)
+		if err == nil {
+			select {
+			case k.events <- completion:
+			case <-ctx.Done():
+			}
+			return
+		}
+		log.Printf("PID %d: release failed: %v; retrying in %s", pid, err, retryDelay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retryDelay):
+		}
+	}
 }

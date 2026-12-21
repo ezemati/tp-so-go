@@ -14,6 +14,8 @@ type State struct {
 	dispatchAccepted chan struct{}
 	lastPID          api.PID
 	dispatchID       uint64
+	allocating       bool
+	releasing        int
 
 	// TODO: Uncomment and maintain this map when Kernel needs to look up arbitrary processes by PID.
 	// processes map[api.PID]*process

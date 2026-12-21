@@ -42,17 +42,12 @@ func (c *CPU) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 // Reject invalid programs before acknowledging the dispatch.
 func validProgram(pcb api.PCB) bool {
 	for pc := pcb.PC; pc < uint32(len(pcb.Instructions)); pc++ {
-		switch pcb.Instructions[pc].Op {
-		case api.OpExit:
-			return true
-		case api.OpIO:
-			if len(pcb.Instructions[pc].Args) != 1 {
-				return false
-			}
-		case api.OpNoOp, api.OpRead, api.OpWrite, api.OpCopy:
-			continue
-		default:
+		instruction := pcb.Instructions[pc]
+		if len(instruction.Args) != instruction.Op.ArgCount() {
 			return false
+		}
+		if instruction.Op == api.OpExit {
+			return true
 		}
 	}
 	return false

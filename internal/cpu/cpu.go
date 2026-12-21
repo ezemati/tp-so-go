@@ -12,19 +12,22 @@ import (
 )
 
 type CPU struct {
-	cfg    Config
-	kernel *api.KernelClient
-	events chan CPUEvent
-	busy   atomic.Bool
+	cfg     Config
+	kernel  *api.KernelClient
+	memoria *api.MemoriaClient
+	paging  api.PagingParameters
+	events  chan CPUEvent
+	busy    atomic.Bool
 	State
 }
 
 func New(ctx context.Context, cfg Config) *CPU {
 	c := &CPU{
-		cfg:    cfg,
-		kernel: api.NewKernelClient(cfg.KernelURL),
-		events: make(chan CPUEvent, 100),
-		State:  State{TLB: make(map[uint32]uint32)},
+		cfg:     cfg,
+		kernel:  api.NewKernelClient(cfg.KernelURL),
+		memoria: api.NewMemoriaClient(cfg.MemoriaURL),
+		events:  make(chan CPUEvent, 100),
+		State:   State{TLB: make(map[uint32]uint32)},
 	}
 	go c.run(ctx)
 	return c
@@ -35,6 +38,11 @@ func (c *CPU) ListenAndServe() error {
 }
 
 func (c *CPU) run(ctx context.Context) {
+	if c.cfg.MemoriaURL != "" {
+		if err := c.loadPaging(ctx); err != nil {
+			log.Printf("Memoria handshake: %v; will retry on memory access", err)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -58,7 +66,7 @@ func (c *CPU) onDispatch(ctx context.Context, e processDispatched) {
 	c.Current = &result
 	burstStart := time.Now()
 	var err error
-	result.Reason, err = c.execute()
+	result.Reason, err = c.execute(ctx)
 	result.ExecutedMS = time.Since(burstStart).Milliseconds()
 	c.Reset()
 	c.busy.Store(false)
@@ -69,7 +77,7 @@ func (c *CPU) onDispatch(ctx context.Context, e processDispatched) {
 	c.reportCompletion(ctx, result)
 }
 
-func (c *CPU) execute() (api.StopReason, error) {
+func (c *CPU) execute(ctx context.Context) (api.StopReason, error) {
 	current := c.Current
 	pcb := &current.PCB
 	log.Printf("PID %d: EXEC (PC=%d)", pcb.PID, pcb.PC)
@@ -86,9 +94,12 @@ func (c *CPU) execute() (api.StopReason, error) {
 		case api.OpNoOp:
 			time.Sleep(time.Duration(c.cfg.NoopDelayMS) * time.Millisecond)
 			pcb.PC++
+		case api.OpRead, api.OpWrite, api.OpCopy:
+			if err := c.access(ctx, instruction); err != nil {
+				return api.StopError, err
+			}
+			pcb.PC++
 		default:
-			// TODO: Translate logical addresses and execute READ, WRITE, and COPY through Memoria.
-			// TODO: Apply FIFO/LRU TLB replacement and invalidate stale mappings on frame reuse.
 			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", instruction.Op, pcb.PC)
 		}
 		// While busy, only interrupts can enter the queue. Check all pending

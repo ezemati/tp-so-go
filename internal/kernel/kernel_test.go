@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,7 +13,43 @@ import (
 	"time"
 
 	"github.com/ezemati/tp-so-go/internal/api"
+	"github.com/ezemati/tp-so-go/internal/memoria"
 )
+
+func TestLostAllocationResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	swapDir := t.TempDir()
+	memory, err := memoria.New(ctx, memoria.Config{
+		MemorySizeBytes: 64, PageSizeBytes: 64, EntriesPerTable: 1,
+		FramesPerProcess: 1, SwapPath: swapDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := memory.Routes()
+	memoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/allocate" {
+			allocationResponse := httptest.NewRecorder()
+			routes.ServeHTTP(allocationResponse, r)
+			if allocationResponse.Code != http.StatusOK {
+				t.Errorf("allocation failed: %s", allocationResponse.Body)
+			}
+			panic(http.ErrAbortHandler) // Lose the response after committing the allocation.
+		}
+		routes.ServeHTTP(w, r)
+	}))
+	defer memoryServer.Close()
+	k := New(ctx, Config{MemoriaURL: memoryServer.URL, MultiprogrammingDegree: 1})
+	reply := make(chan submissionResult, 1)
+	k.events <- programSubmitted{program: api.Submission{Size: 64}, reply: reply}
+	if result := receive(t, ctx, reply); result.status != http.StatusBadGateway {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if files, err := os.ReadDir(swapDir); err != nil || len(files) != 0 {
+		t.Fatalf("swap after failed admission: %v %v", files, err)
+	}
+}
 
 func TestSubmitRejectsNullOperand(t *testing.T) {
 	k := New(t.Context(), Config{MultiprogrammingDegree: 1})
@@ -25,44 +62,87 @@ func TestSubmitRejectsNullOperand(t *testing.T) {
 	}
 }
 
-func TestAdmissionAndDispatchFIFO(t *testing.T) {
+func stubMemoria(t *testing.T, release func(api.PID)) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /allocate", func(w http.ResponseWriter, r *http.Request) {
+		var req api.Allocation
+		if !decodeRequest(r, &req) {
+			t.Error("invalid allocation request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		json.NewEncoder(w).Encode(100 + req.PID)
+	})
+	mux.HandleFunc("POST /release", func(w http.ResponseWriter, r *http.Request) {
+		var pid api.PID
+		if !decodeRequest(r, &pid) {
+			t.Error("invalid release request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if release != nil {
+			release(pid)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestDelayedRelease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	cpuURL, dispatches := stubCPU(t, func(api.DispatchRequest) int {
 		return http.StatusAccepted
 	})
 
-	// Drive the scheduler synchronously so all arrivals precede the first completion.
-	k := &Kernel{
-		cfg: Config{MultiprogrammingDegree: 2}, cpu: api.NewCPUClient(cpuURL),
-		events: make(chan KernelEvent, 4),
-	}
-	sizes := []uint32{64, 128, 256, 512}
-	for _, size := range sizes {
-		k.onSubmit(programSubmitted{
-			program: api.Submission{Size: size, Instructions: []api.Instruction{{Op: api.OpExit}}},
-			reply:   make(chan submissionResult, 1),
-		})
-		k.schedule(ctx)
-	}
-	for i, size := range sizes {
-		// Before the last dispatch there should always be one more process in READY.
-		wantReady := min(1, len(sizes)-i-1)
-		wantNew := len(sizes) - i - 1 - wantReady
-		if k.exec == nil || len(k.readyQueue) != wantReady || len(k.newQueue) != wantNew {
-			t.Fatalf("before dispatch %d: EXEC=%v, READY=%d, NEW=%d; want one EXEC, %d READY, %d NEW",
-				i+1, k.exec != nil, len(k.readyQueue), len(k.newQueue), wantReady, wantNew)
+	releaseStarted, allowRelease := make(chan struct{}), make(chan struct{})
+	memURL := stubMemoria(t, func(pid api.PID) {
+		if pid == 1 {
+			close(releaseStarted)
+			select {
+			case <-allowRelease:
+			case <-ctx.Done():
+			}
 		}
+	})
+	k := New(ctx, Config{CPUURL: cpuURL, MemoriaURL: memURL, MultiprogrammingDegree: 2})
+	var replies [3]chan submissionResult
+	for i := range replies {
+		replies[i] = make(chan submissionResult, 1)
+		k.events <- programSubmitted{program: api.Submission{Size: 64}, reply: replies[i]}
+	}
+	nextDispatch := func(pid api.PID) api.DispatchRequest {
+		t.Helper()
 		req := receive(t, ctx, dispatches)
-		if req.PCB.Size != size {
-			t.Fatalf("dispatch %d: got size %d, want %d", i+1, req.PCB.Size, size)
+		if req.PCB.PID != pid || req.PCB.PageTable != 100+uint32(pid) {
+			t.Fatalf("expected PID %d with its allocated table, got %+v", pid, req.PCB)
 		}
-		req.PCB.PC++
-		k.onCPUFinished(cpuFinished{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit})
-		k.schedule(ctx)
+		return req
 	}
-	if k.exec != nil || len(k.readyQueue) != 0 || len(k.newQueue) != 0 {
-		t.Fatal("scheduler not empty after final EXIT")
+	exit := func(req api.DispatchRequest) {
+		k.events <- cpuFinished{DispatchID: req.DispatchID, PCB: req.PCB, Reason: api.StopExit}
+	}
+
+	exit(nextDispatch(1))
+	receive(t, ctx, releaseStarted)
+
+	// PID 2 can finish I/O while PID 1 still holds its slot. PID 3 must wait.
+	secondDispatch := nextDispatch(2)
+	k.events <- cpuFinished{DispatchID: secondDispatch.DispatchID, PCB: secondDispatch.PCB, Reason: api.StopIO, IODurationMS: 30}
+	resumed := nextDispatch(2)
+	if len(replies[0]) != 0 {
+		t.Fatal("replied before release")
+	}
+	close(allowRelease)
+	exit(resumed)
+	exit(nextDispatch(3))
+	for _, reply := range replies {
+		if res := receive(t, ctx, reply); res.err != nil {
+			t.Fatal(res.err)
+		}
 	}
 }
 
@@ -79,7 +159,7 @@ func TestFIFOIOAndBlockedAdmission(t *testing.T) {
 		for i, ioDurationMS := range []uint32{60, 10} {
 			k.dispatchID++
 			k.exec = &process{pcb: api.PCB{PID: api.PID(i + 1)}}
-			k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ioDurationMS})
+			k.onCPUFinished(ctx, cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ioDurationMS})
 		}
 
 		// Both the active and queued I/O requests still occupy admission slots.
@@ -116,7 +196,7 @@ func TestBurstEstimateAcrossPreemptions(t *testing.T) {
 	k.newQueue = nil
 	for _, wantRemainingMS := range []float64{700, 400} {
 		k.dispatchID++
-		k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
+		k.onCPUFinished(t.Context(), cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopPreempted, ExecutedMS: 300})
 		k.exec = &k.readyQueue[0]
 		k.readyQueue = nil
 		if k.exec.remainingMS() != wantRemainingMS || k.exec.estimateMS != 1000 {
@@ -124,7 +204,7 @@ func TestBurstEstimateAcrossPreemptions(t *testing.T) {
 		}
 	}
 	k.dispatchID++
-	k.onCPUFinished(cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
+	k.onCPUFinished(t.Context(), cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, ExecutedMS: 200})
 	blocked := k.blockedQueue[0].process
 	if blocked.estimateMS != 950 || blocked.remainingMS() != 950 {
 		t.Fatalf("expected 25%% of 800ms + 75%% of 1000ms with a fresh burst, got %+v", blocked)
@@ -150,7 +230,7 @@ func TestSRTPreemptionAndResume(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	k := New(ctx, Config{
-		CPUURL: server.URL, MultiprogrammingDegree: 2,
+		CPUURL: server.URL, MemoriaURL: stubMemoria(t, nil), MultiprogrammingDegree: 2,
 		SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5,
 	})
 	firstReply, secondReply := make(chan submissionResult, 1), make(chan submissionResult, 1)
@@ -273,7 +353,7 @@ func stubCPU(t *testing.T, status func(api.DispatchRequest) int) (string, <-chan
 
 func newTestKernelClient(t *testing.T, ctx context.Context, cpuURL string) *api.KernelClient {
 	t.Helper()
-	server := httptest.NewServer(New(ctx, Config{CPUURL: cpuURL, MultiprogrammingDegree: 1}).Routes())
+	server := httptest.NewServer(New(ctx, Config{CPUURL: cpuURL, MemoriaURL: stubMemoria(t, nil), MultiprogrammingDegree: 1}).Routes())
 	t.Cleanup(server.Close)
 	return api.NewKernelClient(server.URL)
 }

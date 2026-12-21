@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"log"
 
 	"github.com/ezemati/tp-so-go/internal/memoria"
@@ -12,6 +12,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// TODO: Start the Memoria HTTP server and event loop for paging and swap.
-	fmt.Printf("Memoria config: %+v\n", settings)
+	server, err := memoria.New(context.Background(), settings)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(server.ListenAndServe())
 }
