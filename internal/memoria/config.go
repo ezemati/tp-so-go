@@ -1,6 +1,11 @@
 package memoria
 
-import "github.com/ezemati/tp-so-go/internal/config"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/ezemati/tp-so-go/internal/config"
+)
 
 type Config struct {
 	ListenAddr           string
@@ -23,6 +28,9 @@ func LoadConfig() (Config, error) {
 		ListenAddr:           settings["listen_addr"],
 		ReplacementAlgorithm: settings["replacement_algorithm"],
 		SwapPath:             settings["swap_path"],
+	}
+	if !strings.EqualFold(cfg.ReplacementAlgorithm, "CLOCK") && !strings.EqualFold(cfg.ReplacementAlgorithm, "CLOCK-M") {
+		return Config{}, fmt.Errorf("invalid replacement_algorithm %q: expected CLOCK or CLOCK-M", cfg.ReplacementAlgorithm)
 	}
 	if err := config.ReadInts(settings, map[string]*int{
 		"memory_size_bytes":  &cfg.MemorySizeBytes,

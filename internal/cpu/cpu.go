@@ -27,7 +27,6 @@ func New(ctx context.Context, cfg Config) *CPU {
 		kernel:  api.NewKernelClient(cfg.KernelURL),
 		memoria: api.NewMemoriaClient(cfg.MemoriaURL),
 		events:  make(chan CPUEvent, 100),
-		State:   State{TLB: make(map[uint32]uint32)},
 	}
 	go c.run(ctx)
 	return c

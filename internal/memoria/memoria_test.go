@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ezemati/tp-so-go/internal/api"
 )
@@ -92,11 +94,110 @@ func TestDemandPagingAndFrameLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Frame(ctx, 1, firstTableID, 0); err == nil {
-		t.Fatal("exceeded frame limit")
+	if err := client.Write(ctx, 1, physicalAddress, 99); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := client.Read(ctx, 1, physicalAddress); err != nil || got != 42 {
-		t.Fatalf("lost resident word: %d %v", got, err)
+	if got, err := client.Frame(ctx, 1, firstTableID, 0); err != nil || got != frameIndex {
+		t.Fatalf("replacement frame: %d %v", got, err)
+	}
+	if got, err := client.Read(ctx, 1, physicalAddress); err != nil || got != 0 {
+		t.Fatalf("new page: %d %v", got, err)
+	}
+	if info, err := os.Stat(swapPath); err != nil || info.Size() != 21 {
+		t.Fatalf("partial page extended swap: %v %v", info, err)
+	}
+	if got, err := client.Frame(ctx, 1, lastTableID, 0); err != nil || got != frameIndex {
+		t.Fatalf("reload frame: %d %v", got, err)
+	}
+	if got, err := client.Read(ctx, 1, physicalAddress); err != nil || got != 99 {
+		t.Fatalf("dirty reload: %d %v", got, err)
+	}
+}
+
+// These tests use one process with a single second-level table.
+func allocateTestPages(t *testing.T, memory *Memoria, size uint32) uint32 {
+	t.Helper()
+	root, err := memory.allocate(api.Allocation{PID: 1, Size: size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := memory.secondLevel(api.TableLookup{PID: 1, Table: root, Entry: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return table
+}
+
+func TestSwapDelayPerTransfer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, err := New(t.Context(), Config{
+			MemorySizeBytes: 8, PageSizeBytes: 8, EntriesPerTable: 2,
+			FramesPerProcess: 1, SwapPath: t.TempDir(), SwapDelayMS: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := allocateTestPages(t, m, 16)
+		lookup := func(entry uint32, want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			if _, err := m.lookupFrame(api.TableLookup{PID: 1, Table: table, Entry: entry}); err != nil {
+				t.Fatal(err)
+			}
+			if got := time.Since(start); got != want {
+				t.Fatalf("page %d: swap delay %v, want %v", entry, got, want)
+			}
+		}
+		lookup(0, 10*time.Millisecond)
+		lookup(0, 0)
+		lookup(1, 10*time.Millisecond) // clean victim
+		if err := m.write(api.MemoryAccess{PID: 1, Value: 42}); err != nil {
+			t.Fatal(err)
+		}
+		lookup(0, 20*time.Millisecond) // dirty write and page-in
+	})
+}
+
+func TestLocalReplacement(t *testing.T) {
+	for _, test := range []struct {
+		policy       string
+		firstVictim  uint32
+		secondVictim uint32
+	}{
+		{policy: "CLOCK", firstVictim: 0, secondVictim: 2},
+		{policy: "clock-m", firstVictim: 1, secondVictim: 0},
+	} {
+		t.Run(test.policy, func(t *testing.T) {
+			memory, err := New(t.Context(), Config{
+				MemorySizeBytes: 24, PageSizeBytes: 8, EntriesPerTable: 5,
+				FramesPerProcess: 3, ReplacementAlgorithm: test.policy, SwapPath: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := allocateTestPages(t, memory, 40)
+			checkFrame := func(page, want uint32) {
+				t.Helper()
+				got, err := memory.lookupFrame(api.TableLookup{PID: 1, Table: table, Entry: page})
+				if err != nil || got != want {
+					t.Fatalf("page %d: frame %d, want %d: %v", page, got, want, err)
+				}
+			}
+			checkFrame(0, 0)
+			checkFrame(1, 1)
+			checkFrame(2, 2)
+			// Dirty page 0. CLOCK takes it first; CLOCK-M prefers clean page 1.
+			if err := memory.write(api.MemoryAccess{PID: 1, Address: 0, Value: 42}); err != nil {
+				t.Fatal(err)
+			}
+			checkFrame(3, test.firstVictim)
+			// A TLB hit references the next candidate without a table walk.
+			nextFrame := test.firstVictim + 1
+			if _, err := memory.read(api.MemoryAccess{PID: 1, Address: nextFrame * 8}); err != nil {
+				t.Fatal(err)
+			}
+			checkFrame(4, test.secondVictim)
+		})
 	}
 }
 

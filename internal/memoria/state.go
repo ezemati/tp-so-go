@@ -23,16 +23,19 @@ type State struct {
 }
 
 type frame struct {
-	pid  api.PID
-	page int
+	pid   api.PID
+	page  int
+	used  bool
+	dirty bool
 }
 
 type process struct {
-	rootTableID uint32
-	size        int
-	swap        string
-	tables      []map[uint32]uint32 // second-level entry -> resident frame
-	resident    int
+	rootTableID    uint32
+	size           int
+	swap           string
+	tables         []map[uint32]uint32 // second-level entry -> resident frame
+	residentFrames []int               // frame indices in allocation order
+	clockHand      int                 // position of the next candidate in residentFrames
 }
 
 func (s *State) allocate(req api.Allocation) (uint32, error) {
@@ -89,10 +92,8 @@ func (s *State) release(pid api.PID) error {
 	if err := os.Remove(proc.swap); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	for _, table := range proc.tables {
-		for _, frameIndex := range table {
-			s.frames[frameIndex] = frame{}
-		}
+	for _, frameIndex := range proc.residentFrames {
+		s.frames[frameIndex] = frame{}
 	}
 	delete(s.processes, pid)
 	log.Printf("PID %d: released memory and swap", pid)
@@ -118,38 +119,86 @@ func (s *State) lookupFrame(req api.TableLookup) (uint32, error) {
 	}
 	table := proc.tables[tableIndex]
 	if frameIndex, resident := table[req.Entry]; resident {
+		s.frames[frameIndex].used = true
 		return frameIndex, nil
 	}
 	pageNumber := tableIndex*s.cfg.EntriesPerTable + int(req.Entry)
-	pageSize := s.cfg.PageSizeBytes
-	if pageNumber > (proc.size-1)/pageSize {
+	if pageNumber > (proc.size-1)/s.cfg.PageSizeBytes {
 		return 0, fmt.Errorf("page outside process")
 	}
-	if proc.resident >= s.cfg.FramesPerProcess {
-		return 0, fmt.Errorf("process frame limit reached")
+	return s.handlePageFault(req.PID, proc, pageNumber)
+}
+
+func (s *State) handlePageFault(pid api.PID, proc *process, pageNumber int) (uint32, error) {
+	replacing := len(proc.residentFrames) == s.cfg.FramesPerProcess
+	var frameIndex int
+	if replacing {
+		frameIndex = s.selectVictim(proc)
+	} else {
+		frameIndex = slices.Index(s.frames, frame{})
+		if frameIndex < 0 {
+			return 0, fmt.Errorf("no free frames")
+		}
 	}
-	freeFrame := slices.Index(s.frames, frame{})
-	if freeFrame < 0 {
-		return 0, fmt.Errorf("no free frames")
-	}
-	time.Sleep(time.Duration(s.cfg.SwapDelayMS) * time.Millisecond)
-	swapFile, err := os.Open(proc.swap)
-	if err != nil {
+	previous := s.frames[frameIndex]
+	if err := s.loadPageIntoFrame(proc, pageNumber, frameIndex); err != nil {
 		return 0, err
+	}
+
+	// Change both mappings only after the swap transfers succeed.
+	entries := s.cfg.EntriesPerTable
+	if replacing {
+		oldTable := proc.tables[previous.page/entries]
+		delete(oldTable, uint32(previous.page%entries))
+		log.Printf("PID %d: evicted page %d (dirty=%t)", pid, previous.page, previous.dirty)
+	} else {
+		proc.residentFrames = append(proc.residentFrames, frameIndex)
+	}
+	newTable := proc.tables[pageNumber/entries]
+	newTable[uint32(pageNumber%entries)] = uint32(frameIndex)
+	s.frames[frameIndex] = frame{pid: pid, page: pageNumber, used: true}
+	log.Printf("PID %d: page %d -> frame %d", pid, pageNumber, frameIndex)
+	return uint32(frameIndex), nil
+}
+
+func (s *State) loadPageIntoFrame(proc *process, pageNumber, frameIndex int) error {
+	swapFile, err := os.OpenFile(proc.swap, os.O_RDWR, 0)
+	if err != nil {
+		return err
 	}
 	defer swapFile.Close()
-	frameBytes := s.ram[freeFrame*pageSize : (freeFrame+1)*pageSize]
-	clear(frameBytes)
-	swapOffset := pageNumber * pageSize
-	validBytes := min(pageSize, proc.size-swapOffset)
-	if _, err := swapFile.ReadAt(frameBytes[:validBytes], int64(swapOffset)); err != nil {
-		return 0, err
+	start := frameIndex * s.cfg.PageSizeBytes
+	frameBytes := s.ram[start : start+s.cfg.PageSizeBytes]
+	previous := s.frames[frameIndex]
+	if previous.dirty {
+		if err := s.writePageToSwap(swapFile, proc.size, previous.page, frameBytes); err != nil {
+			return err
+		}
 	}
-	s.frames[freeFrame] = frame{pid: req.PID, page: pageNumber}
-	table[req.Entry] = uint32(freeFrame)
-	proc.resident++
-	log.Printf("PID %d: page %d -> frame %d", req.PID, pageNumber, freeFrame)
-	return uint32(freeFrame), nil
+	// Keep the resident page intact if the incoming read fails.
+	incoming, err := s.readPageFromSwap(swapFile, proc.size, pageNumber)
+	if err != nil {
+		return err
+	}
+	copy(frameBytes, incoming)
+	return nil
+}
+
+func (s *State) writePageToSwap(file *os.File, processSize, pageNumber int, data []byte) error {
+	offset := pageNumber * s.cfg.PageSizeBytes
+	validBytes := min(s.cfg.PageSizeBytes, processSize-offset)
+	time.Sleep(time.Duration(s.cfg.SwapDelayMS) * time.Millisecond)
+	_, err := file.WriteAt(data[:validBytes], int64(offset))
+	return err
+}
+
+func (s *State) readPageFromSwap(file *os.File, processSize, pageNumber int) ([]byte, error) {
+	offset := pageNumber * s.cfg.PageSizeBytes
+	validBytes := min(s.cfg.PageSizeBytes, processSize-offset)
+	data := make([]byte, s.cfg.PageSizeBytes)
+	time.Sleep(time.Duration(s.cfg.SwapDelayMS) * time.Millisecond)
+	_, err := file.ReadAt(data[:validBytes], int64(offset))
+	return data, err
 }
 
 func (s *State) word(req api.MemoryAccess) ([]byte, error) {
@@ -163,6 +212,7 @@ func (s *State) word(req api.MemoryAccess) ([]byte, error) {
 	if pageOffset+4 > pageSize || logicalAddress+4 > proc.size {
 		return nil, fmt.Errorf("word at address %d exceeds page or process bounds", physicalAddress)
 	}
+	s.frames[frameIndex].used = true
 	return s.ram[physicalAddress : physicalAddress+4], nil
 }
 
@@ -180,5 +230,6 @@ func (s *State) write(req api.MemoryAccess) error {
 		return err
 	}
 	binary.LittleEndian.PutUint32(word, req.Value)
+	s.frames[int(req.Address)/s.cfg.PageSizeBytes].dirty = true
 	return nil
 }

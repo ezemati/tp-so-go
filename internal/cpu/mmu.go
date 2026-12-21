@@ -4,9 +4,44 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 
 	"github.com/ezemati/tp-so-go/internal/api"
 )
+
+type tlbEntry struct {
+	page, frame uint32
+}
+
+func (c *CPU) cachedFrame(page uint32) (uint32, bool) {
+	for i, entry := range c.tlb {
+		if entry.page != page {
+			continue
+		}
+		// FIFO keeps insertion order. LRU moves the last access to the back.
+		if strings.EqualFold(c.cfg.TLBReplacement, "LRU") {
+			c.tlb = slices.Delete(c.tlb, i, i+1)
+			c.tlb = append(c.tlb, entry)
+		}
+		return entry.frame, true
+	}
+	return 0, false
+}
+
+func (c *CPU) cacheFrame(page, frame uint32) {
+	if c.cfg.TLBEntries <= 0 {
+		return
+	}
+	// Memoria may have reused a cached frame for this page.
+	c.tlb = slices.DeleteFunc(c.tlb, func(entry tlbEntry) bool {
+		return entry.frame == frame
+	})
+	if len(c.tlb) == c.cfg.TLBEntries {
+		c.tlb = slices.Delete(c.tlb, 0, 1)
+	}
+	c.tlb = append(c.tlb, tlbEntry{page: page, frame: frame})
+}
 
 func (c *CPU) loadPaging(ctx context.Context) error {
 	params, err := c.memoria.Parameters(ctx)
@@ -32,6 +67,11 @@ func (c *CPU) translate(ctx context.Context, logicalAddress uint32) (uint32, err
 	if uint64(logicalAddress)+4 > uint64(pcb.Size) || pageOffset > pageSize-4 {
 		return 0, fmt.Errorf("invalid word at logical address %d", logicalAddress)
 	}
+	if frameIndex, hit := c.cachedFrame(pageNumber); hit {
+		log.Printf("PID %d: TLB HIT page %d -> frame %d", pcb.PID, pageNumber, frameIndex)
+		return frameIndex*pageSize + pageOffset, nil
+	}
+	log.Printf("PID %d: TLB MISS page %d", pcb.PID, pageNumber)
 	secondLevelID, err := c.memoria.SecondLevel(ctx, pcb.PID, pcb.PageTable, pageNumber/entriesPerTable)
 	if err != nil {
 		return 0, err
@@ -40,6 +80,7 @@ func (c *CPU) translate(ctx context.Context, logicalAddress uint32) (uint32, err
 	if err != nil {
 		return 0, err
 	}
+	c.cacheFrame(pageNumber, frameIndex)
 	return frameIndex*pageSize + pageOffset, nil
 }
 

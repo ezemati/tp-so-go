@@ -1,6 +1,11 @@
 package cpu
 
-import "github.com/ezemati/tp-so-go/internal/config"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/ezemati/tp-so-go/internal/config"
+)
 
 type Config struct {
 	ListenAddr     string
@@ -21,6 +26,9 @@ func LoadConfig() (Config, error) {
 		KernelURL:      settings["kernel_url"],
 		MemoriaURL:     settings["memoria_url"],
 		TLBReplacement: settings["tlb_replacement"],
+	}
+	if !strings.EqualFold(cfg.TLBReplacement, "FIFO") && !strings.EqualFold(cfg.TLBReplacement, "LRU") {
+		return Config{}, fmt.Errorf("invalid tlb_replacement %q: expected FIFO or LRU", cfg.TLBReplacement)
 	}
 	if err := config.ReadInts(settings, map[string]*int{
 		"tlb_entries":   &cfg.TLBEntries,
