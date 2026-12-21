@@ -149,7 +149,7 @@ func TestDelayedRelease(t *testing.T) {
 			}
 		}
 	})
-	k := New(ctx, Config{CPUURL: cpuURL, MemoriaURL: memURL, MultiprogrammingDegree: 2})
+	k := New(ctx, Config{CPUURL: cpuURL, MemoriaURL: memURL, MultiprogrammingDegree: 2, MaxBlockedTimeMS: 1000})
 	var replies [3]chan submissionResult
 	for i := range replies {
 		replies[i] = make(chan submissionResult, 1)
@@ -187,29 +187,126 @@ func TestDelayedRelease(t *testing.T) {
 	}
 }
 
-func TestFIFOIOAndBlockedAdmission(t *testing.T) {
+func TestStaleTimeoutAfterReblocking(t *testing.T) {
+	k := &Kernel{cfg: Config{MaxBlockedTimeMS: 1000}, ioRequests: make(chan ioRequest, 1)}
+	ctx := t.Context()
+	k.block(ctx, process{pcb: api.PCB{PID: 1}}, time.Second)
+	first := k.blockedQueue[0]
+	<-k.ioRequests
+	k.onIOFinished(ctx, ioFinished{pid: 1})
+	k.block(ctx, k.readyQueue[0], time.Second)
+	k.readyQueue = nil
+	k.onBlockedTimeout(ctx, first)
+	k.onIOFinished(ctx, ioFinished{pid: 1})
+	if first.suspension != notSuspended || len(k.readyQueue) != 1 {
+		t.Fatal("stale timeout affected a completed or subsequent request")
+	}
+}
+
+func TestTimeoutIncludesQueuedIO(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		k := &Kernel{cfg: Config{MaxBlockedTimeMS: 20}, events: make(chan KernelEvent, 4), ioRequests: make(chan ioRequest, 1)}
+		start := time.Now()
+		k.block(ctx, process{pcb: api.PCB{PID: 1}}, 100*time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+		k.block(ctx, process{pcb: api.PCB{PID: 2}}, 100*time.Millisecond)
+		for i, want := range []time.Duration{20 * time.Millisecond, 25 * time.Millisecond} {
+			event := receive(t, ctx, k.events).(blockedTimeout)
+			if event.request != k.blockedQueue[i] || time.Since(start) != want {
+				t.Fatalf("timeout at %v, want %v", time.Since(start), want)
+			}
+		}
+		// PID 2 is suspended while waiting; PID 1 finishes I/O before its confirmation.
+		k.occupiedSlots = 2
+		first, second := k.blockedQueue[0], k.blockedQueue[1]
+		first.suspension, second.suspension = suspending, suspending
+		k.onMemorySuspended(second)
+		if req := receive(t, ctx, k.ioRequests); req.pid != 1 || k.occupiedSlots != 1 {
+			t.Fatalf("wrong head or slot count: %+v, %d", req, k.occupiedSlots)
+		}
+		k.onIOFinished(ctx, ioFinished{pid: 1})
+		if req := receive(t, ctx, k.ioRequests); req.pid != 2 || k.occupiedSlots != 1 || len(k.readyQueue) != 0 {
+			t.Fatal("pending suspension blocked the device or released its slot")
+		}
+		k.onIOFinished(ctx, ioFinished{pid: 2})
+		k.onMemorySuspended(first)
+		k.onMemorySuspended(first)
+		if k.occupiedSlots != 0 || len(k.suspendedReady) != 2 || k.suspendedReady[0].pcb.PID != 2 || k.suspendedReady[1].pcb.PID != 1 {
+			t.Fatalf("slots %d, suspended ready %+v", k.occupiedSlots, k.suspendedReady)
+		}
+	})
+}
+
+func TestSuspensionReadmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ioFirst bool
+	}{
+		{"IO finishes during suspension retry", true},
+		{"NEW runs while suspended process waits for IO", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			cpuURL, dispatches := stubCPU(t, func(api.DispatchRequest) int { return http.StatusAccepted })
+			memory := testMemoryRoutes(t, t.TempDir())
+			events := make(chan KernelEvent, 8)
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.ioFirst && r.URL.Path == "/suspend" && attempts.Add(1) == 1 {
+					events <- ioFinished{pid: 1}
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				memory.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			// Drive device completion explicitly while the real Kernel loop runs.
+			k := &Kernel{
+				cfg: Config{MultiprogrammingDegree: 1, MaxBlockedTimeMS: 1},
+				cpu: api.NewCPUClient(cpuURL), memoria: api.NewMemoriaClient(server.URL),
+				memoryTimeout: time.Second, events: events, ioRequests: make(chan ioRequest, 1),
+			}
+			go k.run(ctx)
+			for range 3 {
+				k.events <- programSubmitted{program: api.Submission{Size: 8}, reply: make(chan submissionResult, 1)}
+			}
+			first := receive(t, ctx, dispatches)
+			first.PCB.PC = 1
+			k.events <- cpuFinished{DispatchID: first.DispatchID, PCB: first.PCB, Reason: api.StopIO}
+			if !tc.ioFirst {
+				second := receive(t, ctx, dispatches)
+				if second.PCB.PID != 2 {
+					t.Fatalf("expected NEW while PID 1 still blocked, got %+v", second)
+				}
+				k.events <- ioFinished{pid: first.PCB.PID}
+				k.events <- cpuFinished{DispatchID: second.DispatchID, PCB: second.PCB, Reason: api.StopExit}
+			}
+			if got := receive(t, ctx, dispatches); !reflect.DeepEqual(got.PCB, first.PCB) {
+				t.Fatalf("expected original PCB before NEW: got %+v, want %+v", got.PCB, first.PCB)
+			}
+			if tc.ioFirst && attempts.Load() != 2 {
+				t.Fatal("resumed without retrying the failed suspension")
+			}
+		})
+	}
+}
+
+func TestFIFOIO(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		k := &Kernel{
-			cfg:        Config{MultiprogrammingDegree: 3, SchedulingAlgorithm: "FIFO"},
+			cfg:        Config{MaxBlockedTimeMS: 100},
 			ioRequests: make(chan ioRequest, 1), events: make(chan KernelEvent, 2),
 		}
 		go k.runIODevice(ctx)
 		start := time.Now()
-		for i, ioDurationMS := range []uint32{60, 10} {
-			k.dispatchID++
-			k.exec = &process{pcb: api.PCB{PID: api.PID(i + 1)}}
-			k.onCPUFinished(ctx, cpuFinished{DispatchID: k.dispatchID, PCB: k.exec.pcb, Reason: api.StopIO, IODurationMS: ioDurationMS})
-		}
+		k.block(ctx, process{pcb: api.PCB{PID: 1}}, 60*time.Millisecond)
+		k.block(ctx, process{pcb: api.PCB{PID: 2}}, 10*time.Millisecond)
 
-		// Both the active and queued I/O requests still occupy admission slots.
-		k.exec = &process{pcb: api.PCB{PID: 3}}
-		k.newQueue = []process{{pcb: api.PCB{PID: 4}}}
-		k.schedule(ctx)
-		if len(k.newQueue) != 1 {
-			t.Fatal("admitted PID 4 while two processes were blocked and one was running")
-		}
 		k.onIOFinished(ctx, ioFinished{pid: 2})
 		if len(k.readyQueue) != 0 {
 			t.Fatal("a completion for the queued PID released the active request")
@@ -272,7 +369,7 @@ func TestSRTPreemptionAndResume(t *testing.T) {
 	t.Cleanup(server.Close)
 	k := New(ctx, Config{
 		CPUURL: server.URL, MemoriaURL: stubMemoria(t, nil), MultiprogrammingDegree: 2,
-		SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5,
+		SchedulingAlgorithm: "SRT", InitialEstimateMS: 1000, Alpha: .5, MaxBlockedTimeMS: 1000,
 	})
 	firstReply, secondReply := make(chan submissionResult, 1), make(chan submissionResult, 1)
 	k.events <- programSubmitted{reply: firstReply}

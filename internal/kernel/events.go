@@ -22,6 +22,9 @@ type ioFinished struct {
 	pid api.PID
 }
 
+type blockedTimeout struct{ request *blockedProcess }
+type memorySuspended struct{ request *blockedProcess }
+
 type memoryAllocated struct {
 	table uint32
 	err   error
@@ -36,5 +39,7 @@ func (programSubmitted) isKernelEvent() {}
 func (dispatchFailed) isKernelEvent()   {}
 func (cpuFinished) isKernelEvent()      {}
 func (ioFinished) isKernelEvent()       {}
+func (blockedTimeout) isKernelEvent()   {}
+func (memorySuspended) isKernelEvent()  {}
 func (memoryAllocated) isKernelEvent()  {}
 func (memoryReleased) isKernelEvent()   {}

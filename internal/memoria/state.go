@@ -84,6 +84,49 @@ func createSwap(path string, size int) error {
 	return err
 }
 
+func (s *State) suspend(pid api.PID) error {
+	proc := s.processes[pid]
+	if proc == nil {
+		return fmt.Errorf("unknown PID %d", pid)
+	}
+	if err := s.saveDirtyPages(proc); err != nil {
+		return err
+	}
+	s.freeResidentFrames(proc)
+	log.Printf("PID %d: suspended, frames freed", pid)
+	return nil
+}
+
+// Keep the page tables themselves so the same PCB can fault pages back in.
+func (s *State) freeResidentFrames(proc *process) {
+	for _, index := range proc.residentFrames {
+		s.frames[index] = frame{}
+	}
+	for _, table := range proc.tables {
+		clear(table)
+	}
+	proc.residentFrames = nil
+	proc.clockHand = 0
+}
+
+func (s *State) saveDirtyPages(proc *process) error {
+	file, err := os.OpenFile(proc.swap, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	for _, index := range proc.residentFrames {
+		f := s.frames[index]
+		if !f.dirty {
+			continue
+		}
+		err = s.writePageToSwap(file, proc.size, f.page, s.frameBytes(index))
+		if err != nil {
+			break
+		}
+	}
+	return errors.Join(err, file.Close())
+}
+
 func (s *State) release(pid api.PID) error {
 	proc := s.processes[pid]
 	if proc == nil { // A lost response can cause a retry.
@@ -130,35 +173,33 @@ func (s *State) lookupFrame(req api.TableLookup) (uint32, error) {
 }
 
 func (s *State) handlePageFault(pid api.PID, proc *process, pageNumber int) (uint32, error) {
-	replacing := len(proc.residentFrames) == s.cfg.FramesPerProcess
-	var frameIndex int
-	if replacing {
-		frameIndex = s.selectVictim(proc)
-	} else {
-		frameIndex = slices.Index(s.frames, frame{})
-		if frameIndex < 0 {
-			return 0, fmt.Errorf("no free frames")
-		}
+	frameIndex, err := s.selectFrame(proc)
+	if err != nil {
+		return 0, err
 	}
-	previous := s.frames[frameIndex]
 	if err := s.loadPageIntoFrame(proc, pageNumber, frameIndex); err != nil {
 		return 0, err
 	}
-
 	// Change both mappings only after the swap transfers succeed.
-	entries := s.cfg.EntriesPerTable
-	if replacing {
-		oldTable := proc.tables[previous.page/entries]
-		delete(oldTable, uint32(previous.page%entries))
-		log.Printf("PID %d: evicted page %d (dirty=%t)", pid, previous.page, previous.dirty)
-	} else {
-		proc.residentFrames = append(proc.residentFrames, frameIndex)
-	}
-	newTable := proc.tables[pageNumber/entries]
-	newTable[uint32(pageNumber%entries)] = uint32(frameIndex)
-	s.frames[frameIndex] = frame{pid: pid, page: pageNumber, used: true}
-	log.Printf("PID %d: page %d -> frame %d", pid, pageNumber, frameIndex)
+	s.mapPageToFrame(pid, proc, pageNumber, frameIndex)
 	return uint32(frameIndex), nil
+}
+
+func (s *State) selectFrame(proc *process) (int, error) {
+	// At the per-process limit, replace a local page even if RAM has free frames.
+	if len(proc.residentFrames) == s.cfg.FramesPerProcess {
+		return s.selectVictim(proc), nil
+	}
+	index := slices.Index(s.frames, frame{})
+	if index < 0 {
+		return 0, fmt.Errorf("no free frames")
+	}
+	return index, nil
+}
+
+func (s *State) frameBytes(index int) []byte {
+	start := index * s.cfg.PageSizeBytes
+	return s.ram[start : start+s.cfg.PageSizeBytes]
 }
 
 func (s *State) loadPageIntoFrame(proc *process, pageNumber, frameIndex int) error {
@@ -167,8 +208,7 @@ func (s *State) loadPageIntoFrame(proc *process, pageNumber, frameIndex int) err
 		return err
 	}
 	defer swapFile.Close()
-	start := frameIndex * s.cfg.PageSizeBytes
-	frameBytes := s.ram[start : start+s.cfg.PageSizeBytes]
+	frameBytes := s.frameBytes(frameIndex)
 	previous := s.frames[frameIndex]
 	if previous.dirty {
 		if err := s.writePageToSwap(swapFile, proc.size, previous.page, frameBytes); err != nil {
@@ -182,6 +222,23 @@ func (s *State) loadPageIntoFrame(proc *process, pageNumber, frameIndex int) err
 	}
 	copy(frameBytes, incoming)
 	return nil
+}
+
+func (s *State) mapPageToFrame(pid api.PID, proc *process, pageNumber, frameIndex int) {
+	entries := s.cfg.EntriesPerTable
+	previous := s.frames[frameIndex]
+	replacingPage := previous.pid != 0
+	if replacingPage {
+		oldTable := proc.tables[previous.page/entries]
+		delete(oldTable, uint32(previous.page%entries))
+		log.Printf("PID %d: evicted page %d (dirty=%t)", pid, previous.page, previous.dirty)
+	} else {
+		proc.residentFrames = append(proc.residentFrames, frameIndex)
+	}
+	newTable := proc.tables[pageNumber/entries]
+	newTable[uint32(pageNumber%entries)] = uint32(frameIndex)
+	s.frames[frameIndex] = frame{pid: pid, page: pageNumber, used: true}
+	log.Printf("PID %d: page %d -> frame %d", pid, pageNumber, frameIndex)
 }
 
 func (s *State) writePageToSwap(file *os.File, processSize, pageNumber int, data []byte) error {

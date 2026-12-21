@@ -15,6 +15,11 @@ type allocationRequested struct {
 	reply   chan result
 }
 
+type suspendRequested struct {
+	pid   api.PID
+	reply chan error
+}
+
 type releaseRequested struct {
 	pid   api.PID
 	reply chan error
@@ -42,6 +47,7 @@ type writeRequested struct {
 
 func (parametersRequested) isMemoriaEvent()  {}
 func (allocationRequested) isMemoriaEvent()  {}
+func (suspendRequested) isMemoriaEvent()     {}
 func (releaseRequested) isMemoriaEvent()     {}
 func (secondLevelRequested) isMemoriaEvent() {}
 func (frameRequested) isMemoriaEvent()       {}

@@ -101,14 +101,22 @@ func (c *CPU) execute(ctx context.Context) (api.StopReason, error) {
 		default:
 			return api.StopError, fmt.Errorf("unsupported instruction %q at PC=%d", instruction.Op, pcb.PC)
 		}
-		// While busy, only interrupts can enter the queue. Check all pending
-		// requests so a stale ID cannot delay preemption by an instruction.
-		for range len(c.events) {
-			if interrupt, ok := (<-c.events).(interruptRequested); ok && interrupt.DispatchID == current.DispatchID {
-				return api.StopPreempted, nil
-			}
+		if c.checkInterrupts() {
+			return api.StopPreempted, nil
 		}
 	}
+}
+
+func (c *CPU) checkInterrupts() bool {
+	// While busy, only interrupts can enter the queue. Skip stale requests
+	// so they don't delay a valid interrupt by another instruction.
+	for range len(c.events) {
+		interrupt, ok := (<-c.events).(interruptRequested)
+		if ok && interrupt.DispatchID == c.Current.DispatchID {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *CPU) reportCompletion(ctx context.Context, result api.DispatchResult) {

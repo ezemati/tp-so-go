@@ -60,8 +60,12 @@ func (k *Kernel) run(ctx context.Context) {
 			case memoryAllocated:
 				k.onMemoryAllocated(ctx, e)
 			case memoryReleased:
-				k.releasing--
+				k.occupiedSlots--
 				e.reply <- e.result
+			case blockedTimeout:
+				k.onBlockedTimeout(ctx, e.request)
+			case memorySuspended:
+				k.onMemorySuspended(e.request)
 			case ioFinished:
 				k.onIOFinished(ctx, e)
 			case dispatchFailed:
@@ -88,35 +92,46 @@ func (k *Kernel) onSubmit(e programSubmitted) {
 }
 
 func (k *Kernel) schedule(ctx context.Context) {
-	occupiedSlots := len(k.readyQueue) + len(k.blockedQueue) + k.releasing
-	if k.exec != nil {
-		occupiedSlots++
-	}
-	// TODO: Prefer SUSPENDED-READY processes over NEW when admitting into READY.
-	// Admit only the head of NEW so response timing cannot reorder arrivals.
-	if !k.allocating && len(k.newQueue) > 0 && occupiedSlots < k.cfg.MultiprogrammingDegree {
-		k.allocating = true
-		go k.allocate(ctx, k.newQueue[0].pcb)
-	}
+	k.admit(ctx)
 	if k.exec != nil || len(k.readyQueue) == 0 {
 		return
 	}
-	nextReadyIndex := 0
+	k.exec = k.takeNextReady()
+	k.dispatchID++
+	req := api.DispatchRequest{DispatchID: k.dispatchID, PCB: k.exec.pcb}
+	log.Printf("PID %d: READY -> EXEC (dispatch %d)", req.PCB.PID, req.DispatchID)
+	k.dispatchAccepted = make(chan struct{})
+	go k.dispatch(ctx, req, k.dispatchAccepted)
+}
+
+// FIFO takes the head. SRT keeps FIFO order for equal remaining times.
+func (k *Kernel) takeNextReady() *process {
+	next := 0
 	if k.cfg.SchedulingAlgorithm == "SRT" {
-		for i := range k.readyQueue {
-			if k.readyQueue[i].remainingMS() < k.readyQueue[nextReadyIndex].remainingMS() {
-				nextReadyIndex = i
+		for i, candidate := range k.readyQueue {
+			if candidate.remainingMS() < k.readyQueue[next].remainingMS() {
+				next = i
 			}
 		}
 	}
-	nextProcess := k.readyQueue[nextReadyIndex]
-	k.readyQueue = slices.Delete(k.readyQueue, nextReadyIndex, nextReadyIndex+1)
-	k.exec = &nextProcess
-	k.dispatchID++
-	req := api.DispatchRequest{DispatchID: k.dispatchID, PCB: nextProcess.pcb}
-	log.Printf("PID %d: READY -> EXEC (dispatch %d)", nextProcess.pcb.PID, req.DispatchID)
-	k.dispatchAccepted = make(chan struct{})
-	go k.dispatch(ctx, req, k.dispatchAccepted)
+	proc := k.readyQueue[next]
+	k.readyQueue = slices.Delete(k.readyQueue, next, next+1)
+	return &proc
+}
+
+func (k *Kernel) admit(ctx context.Context) {
+	for len(k.suspendedReady) > 0 && k.occupiedSlots < k.cfg.MultiprogrammingDegree {
+		proc := k.suspendedReady[0]
+		k.suspendedReady = slices.Delete(k.suspendedReady, 0, 1)
+		k.occupiedSlots++
+		k.makeReady(ctx, proc, "SUSPENDED-READY")
+	}
+	// Admit only the head of NEW so response timing cannot reorder arrivals.
+	if !k.allocating && len(k.newQueue) > 0 && k.occupiedSlots < k.cfg.MultiprogrammingDegree {
+		k.occupiedSlots++
+		k.allocating = true
+		go k.allocate(ctx, k.newQueue[0].pcb)
+	}
 }
 
 func (k *Kernel) allocate(ctx context.Context, pcb api.PCB) {
@@ -144,6 +159,7 @@ func (k *Kernel) onMemoryAllocated(ctx context.Context, e memoryAllocated) {
 	if errors.Is(e.err, api.ErrAllocationUnconfirmed) {
 		k.startRelease(ctx, newProcess, result)
 	} else {
+		k.occupiedSlots--
 		newProcess.reply <- result
 	}
 }
@@ -199,18 +215,27 @@ func (k *Kernel) onCPUFinished(ctx context.Context, result cpuFinished) {
 		log.Printf("PID %d: EXEC -> READY (preempted)", running.pcb.PID)
 	case api.StopIO:
 		k.exec = nil
-		running.estimateMS = k.cfg.Alpha*float64(running.executedMS) + (1-k.cfg.Alpha)*running.estimateMS
-		running.executedMS = 0
-		// TODO: Suspend processes that exceed the blocked timeout and readmit them after I/O completes.
+		running.completeBurst(k.cfg.Alpha)
 		ioDuration := time.Duration(result.IODurationMS) * time.Millisecond
-		k.blockedQueue = append(k.blockedQueue, blockedProcess{*running, ioDuration})
-		log.Printf("PID %d: EXEC -> BLOCKED (%s)", running.pcb.PID, ioDuration)
-		// Only the head is ever sent, so the one-slot channel cannot fill up.
-		if len(k.blockedQueue) == 1 {
-			k.startIO()
-		}
+		k.block(ctx, *running, ioDuration)
 	default:
 		k.finish(ctx, http.StatusInternalServerError, fmt.Errorf("CPU stopped with reason %s", result.Reason))
+	}
+}
+
+func (k *Kernel) block(ctx context.Context, proc process, duration time.Duration) {
+	request := &blockedProcess{process: proc, duration: duration}
+	k.blockedQueue = append(k.blockedQueue, request)
+	request.timer = time.AfterFunc(time.Duration(k.cfg.MaxBlockedTimeMS)*time.Millisecond, func() {
+		select {
+		case k.events <- blockedTimeout{request}:
+		case <-ctx.Done():
+		}
+	})
+	log.Printf("PID %d: EXEC -> BLOCKED (%s)", proc.pcb.PID, duration)
+	// Only the head is ever sent, so the one-slot channel cannot fill up.
+	if len(k.blockedQueue) == 1 {
+		k.startIO()
 	}
 }
 
@@ -223,12 +248,48 @@ func (k *Kernel) onIOFinished(ctx context.Context, e ioFinished) {
 	if len(k.blockedQueue) == 0 || k.blockedQueue[0].process.pcb.PID != e.pid {
 		return
 	}
-	unblocked := k.blockedQueue[0].process
+	request := k.blockedQueue[0]
 	k.blockedQueue = slices.Delete(k.blockedQueue, 0, 1)
-	k.makeReady(ctx, unblocked, "BLOCKED")
+	request.timer.Stop()
+	request.ioDone = true
+	// While suspending, onMemorySuspended handles the transition.
+	switch request.suspension {
+	case notSuspended:
+		k.makeReady(ctx, request.process, "BLOCKED")
+	case suspended:
+		k.enqueueSuspendedReady(request.process)
+	}
 	if len(k.blockedQueue) > 0 {
 		k.startIO()
 	}
+}
+
+func (k *Kernel) onBlockedTimeout(ctx context.Context, request *blockedProcess) {
+	// Stop cannot retract a timeout already queued for an earlier I/O.
+	if request.ioDone || request.suspension != notSuspended {
+		return
+	}
+	request.suspension = suspending
+	pid := request.process.pcb.PID
+	log.Printf("PID %d: BLOCKED -> SUSPENDING", pid)
+	go k.retryMemory(ctx, pid, "suspend", k.memoria.Suspend, memorySuspended{request})
+}
+
+func (k *Kernel) onMemorySuspended(request *blockedProcess) {
+	if request.suspension != suspending {
+		return
+	}
+	request.suspension = suspended
+	k.occupiedSlots--
+	log.Printf("PID %d: SUSPENDING -> SUSPENDED-BLOCKED", request.process.pcb.PID)
+	if request.ioDone {
+		k.enqueueSuspendedReady(request.process)
+	}
+}
+
+func (k *Kernel) enqueueSuspendedReady(proc process) {
+	k.suspendedReady = append(k.suspendedReady, proc)
+	log.Printf("PID %d: SUSPENDED-BLOCKED -> SUSPENDED-READY", proc.pcb.PID)
 }
 
 type ioRequest struct {
@@ -270,19 +331,18 @@ func (k *Kernel) finish(ctx context.Context, status int, err error) {
 }
 
 func (k *Kernel) startRelease(ctx context.Context, proc process, result submissionResult) {
-	k.releasing++
-	go k.release(ctx, proc.pcb.PID, memoryReleased{proc.reply, result})
+	go k.retryMemory(ctx, proc.pcb.PID, "release", k.memoria.Release, memoryReleased{proc.reply, result})
 }
 
-func (k *Kernel) release(ctx context.Context, pid api.PID, completion memoryReleased) {
+func (k *Kernel) retryMemory(ctx context.Context, pid api.PID, operation string, call func(context.Context, api.PID) error, completion KernelEvent) {
 	for retryDelay := 100 * time.Millisecond; ; retryDelay = min(2*retryDelay, 5*time.Second) {
 		attemptCtx, cancel := context.WithTimeout(ctx, k.memoryTimeout)
-		err := k.memoria.Release(attemptCtx, pid)
+		err := call(attemptCtx, pid)
 		cancel()
 		if err == nil {
 			break
 		}
-		log.Printf("PID %d: release failed: %v; retrying in %s", pid, err, retryDelay)
+		log.Printf("PID %d: %s failed: %v; retrying in %s", pid, operation, err, retryDelay)
 		select {
 		case <-ctx.Done():
 			return

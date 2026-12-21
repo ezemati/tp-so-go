@@ -158,6 +158,60 @@ func TestSwapDelayPerTransfer(t *testing.T) {
 	})
 }
 
+func TestSuspendSavesDirtyPagesBeforeFreeingFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, err := New(t.Context(), Config{
+			MemorySizeBytes: 24, PageSizeBytes: 8, EntriesPerTable: 4,
+			FramesPerProcess: 3, SwapPath: t.TempDir(), SwapDelayMS: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := allocateTestPages(t, m, 28)
+		load := func(page uint32) uint32 {
+			t.Helper()
+			index, err := m.lookupFrame(api.TableLookup{PID: 1, Table: table, Entry: page})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return index * 8
+		}
+		load(0)
+		for _, page := range []uint32{1, 3} {
+			if err := m.write(api.MemoryAccess{PID: 1, Address: load(page), Value: page + 40}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		proc := m.processes[1]
+		proc.clockHand = 2
+		path := proc.swap
+		proc.swap = t.TempDir()
+		if err := m.suspend(1); err == nil {
+			t.Fatal("suspended with an unwritable swap path")
+		}
+		if len(proc.residentFrames) != 3 || len(proc.tables[0]) != 3 || proc.clockHand != 2 {
+			t.Fatal("failed suspension changed resident state")
+		}
+		proc.swap = path
+		start := time.Now()
+		if err := m.suspend(1); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+			t.Fatalf("two dirty pages took %v", elapsed)
+		}
+		if len(proc.residentFrames) != 0 || len(proc.tables[0]) != 0 || proc.clockHand != 0 {
+			t.Fatal("resident state survived suspension")
+		}
+		clear(m.ram)
+		for _, page := range []uint32{3, 1} {
+			if got, err := m.read(api.MemoryAccess{PID: 1, Address: load(page)}); err != nil || got != page+40 {
+				t.Fatalf("page %d: got %d, %v", page, got, err)
+			}
+		}
+	})
+}
+
 func TestLocalReplacement(t *testing.T) {
 	for _, test := range []struct {
 		policy       string

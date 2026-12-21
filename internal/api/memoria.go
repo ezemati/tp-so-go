@@ -54,6 +54,11 @@ func (c *MemoriaClient) Allocate(ctx context.Context, pid PID, size uint32) (uin
 	return 0, fmt.Errorf("%w: %w", ErrAllocationUnconfirmed, err)
 }
 
+func (c *MemoriaClient) Suspend(ctx context.Context, pid PID) error {
+	_, err := sendJSON(ctx, c.baseURL+"/suspend", pid)
+	return err
+}
+
 func (c *MemoriaClient) Release(ctx context.Context, pid PID) error {
 	_, err := sendJSON(ctx, c.baseURL+"/release", pid)
 	return err

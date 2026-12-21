@@ -61,27 +61,39 @@ func (c *CPU) translate(ctx context.Context, logicalAddress uint32) (uint32, err
 			return 0, err
 		}
 	}
-	pcb := &c.Current.PCB
-	pageSize, entriesPerTable := c.paging.PageSize, c.paging.EntriesPerTable
-	pageNumber, pageOffset := logicalAddress/pageSize, logicalAddress%pageSize
-	if uint64(logicalAddress)+4 > uint64(pcb.Size) || pageOffset > pageSize-4 {
+	pageNumber, pageOffset := logicalAddress/c.paging.PageSize, logicalAddress%c.paging.PageSize
+	if uint64(logicalAddress)+4 > uint64(c.Current.PCB.Size) || pageOffset > c.paging.PageSize-4 {
 		return 0, fmt.Errorf("invalid word at logical address %d", logicalAddress)
 	}
-	if frameIndex, hit := c.cachedFrame(pageNumber); hit {
-		log.Printf("PID %d: TLB HIT page %d -> frame %d", pcb.PID, pageNumber, frameIndex)
-		return frameIndex*pageSize + pageOffset, nil
-	}
-	log.Printf("PID %d: TLB MISS page %d", pcb.PID, pageNumber)
-	secondLevelID, err := c.memoria.SecondLevel(ctx, pcb.PID, pcb.PageTable, pageNumber/entriesPerTable)
+	frameIndex, err := c.resolveFrame(ctx, pageNumber)
 	if err != nil {
 		return 0, err
 	}
-	frameIndex, err := c.memoria.Frame(ctx, pcb.PID, secondLevelID, pageNumber%entriesPerTable)
+	return frameIndex*c.paging.PageSize + pageOffset, nil
+}
+
+func (c *CPU) resolveFrame(ctx context.Context, pageNumber uint32) (uint32, error) {
+	if frameIndex, hit := c.cachedFrame(pageNumber); hit {
+		log.Printf("PID %d: TLB HIT page %d -> frame %d", c.Current.PCB.PID, pageNumber, frameIndex)
+		return frameIndex, nil
+	}
+	log.Printf("PID %d: TLB MISS page %d", c.Current.PCB.PID, pageNumber)
+	frameIndex, err := c.walkPageTables(ctx, pageNumber)
 	if err != nil {
 		return 0, err
 	}
 	c.cacheFrame(pageNumber, frameIndex)
-	return frameIndex*pageSize + pageOffset, nil
+	return frameIndex, nil
+}
+
+func (c *CPU) walkPageTables(ctx context.Context, pageNumber uint32) (uint32, error) {
+	rootEntry := pageNumber / c.paging.EntriesPerTable
+	secondLevelID, err := c.memoria.SecondLevel(ctx, c.Current.PCB.PID, c.Current.PCB.PageTable, rootEntry)
+	if err != nil {
+		return 0, err
+	}
+	secondLevelEntry := pageNumber % c.paging.EntriesPerTable
+	return c.memoria.Frame(ctx, c.Current.PCB.PID, secondLevelID, secondLevelEntry)
 }
 
 func (c *CPU) readWord(ctx context.Context, logicalAddress uint32) (uint32, error) {

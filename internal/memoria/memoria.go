@@ -64,6 +64,8 @@ func (m *Memoria) run() {
 			case allocationRequested:
 				rootTableID, err := m.allocate(e.request)
 				e.reply <- result{value: rootTableID, err: err}
+			case suspendRequested:
+				e.reply <- m.suspend(e.pid)
 			case releaseRequested:
 				e.reply <- m.release(e.pid)
 			case secondLevelRequested:

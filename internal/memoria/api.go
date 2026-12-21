@@ -13,6 +13,7 @@ func (m *Memoria) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /parameters", m.handleParameters)
 	mux.HandleFunc("POST /allocate", m.handleAllocate)
+	mux.HandleFunc("POST /suspend", m.handleSuspend)
 	mux.HandleFunc("POST /release", m.handleRelease)
 	mux.HandleFunc("POST /second-level", m.handleSecondLevel)
 	mux.HandleFunc("POST /frame", m.handleFrame)
@@ -44,6 +45,18 @@ func (m *Memoria) handleAllocate(w http.ResponseWriter, r *http.Request) {
 	event := allocationRequested{request: req, reply: make(chan result, 1)}
 	if m.sendEvent(w, r, event) {
 		writeResult(w, <-event.reply)
+	}
+}
+
+func (m *Memoria) handleSuspend(w http.ResponseWriter, r *http.Request) {
+	var pid api.PID
+	if !api.DecodeRequest(r, &pid) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	event := suspendRequested{pid: pid, reply: make(chan error, 1)}
+	if m.sendEvent(w, r, event) {
+		writeStatus(w, <-event.reply)
 	}
 }
 
