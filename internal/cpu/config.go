@@ -25,9 +25,9 @@ func LoadConfig() (Config, error) {
 		ListenAddr:     settings["listen_addr"],
 		KernelURL:      settings["kernel_url"],
 		MemoriaURL:     settings["memoria_url"],
-		TLBReplacement: settings["tlb_replacement"],
+		TLBReplacement: strings.ToUpper(settings["tlb_replacement"]),
 	}
-	if !strings.EqualFold(cfg.TLBReplacement, "FIFO") && !strings.EqualFold(cfg.TLBReplacement, "LRU") {
+	if cfg.TLBReplacement != "FIFO" && cfg.TLBReplacement != "LRU" {
 		return Config{}, fmt.Errorf("invalid tlb_replacement %q: expected FIFO or LRU", cfg.TLBReplacement)
 	}
 	if err := config.ReadInts(settings, map[string]*int{

@@ -3,6 +3,7 @@ package kernel
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/ezemati/tp-so-go/internal/config"
 )
@@ -30,13 +31,15 @@ func LoadConfig() (Config, error) {
 	if alpha < 0 || alpha > 1 {
 		return Config{}, fmt.Errorf("alpha must be between 0 and 1")
 	}
-
 	cfg := Config{
 		ListenAddr:          settings["listen_addr"],
 		CPUURL:              settings["cpu_url"],
 		MemoriaURL:          settings["memoria_url"],
-		SchedulingAlgorithm: settings["scheduling_algorithm"],
+		SchedulingAlgorithm: strings.ToUpper(settings["scheduling_algorithm"]),
 		Alpha:               alpha,
+	}
+	if cfg.SchedulingAlgorithm != "FIFO" && cfg.SchedulingAlgorithm != "SRT" {
+		return Config{}, fmt.Errorf("invalid scheduling_algorithm %q: expected FIFO or SRT", cfg.SchedulingAlgorithm)
 	}
 	if err := config.ReadInts(settings, map[string]*int{
 		"initial_estimate_ms":     &cfg.InitialEstimateMS,

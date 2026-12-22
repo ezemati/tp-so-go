@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"strings"
 
 	"github.com/ezemati/tp-so-go/internal/api"
 )
@@ -20,7 +19,7 @@ func (c *CPU) cachedFrame(page uint32) (uint32, bool) {
 			continue
 		}
 		// FIFO keeps insertion order. LRU moves the last access to the back.
-		if strings.EqualFold(c.cfg.TLBReplacement, "LRU") {
+		if c.cfg.TLBReplacement == "LRU" {
 			c.tlb = slices.Delete(c.tlb, i, i+1)
 			c.tlb = append(c.tlb, entry)
 		}

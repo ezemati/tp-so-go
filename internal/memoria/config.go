@@ -26,10 +26,10 @@ func LoadConfig() (Config, error) {
 	}
 	cfg := Config{
 		ListenAddr:           settings["listen_addr"],
-		ReplacementAlgorithm: settings["replacement_algorithm"],
+		ReplacementAlgorithm: strings.ToUpper(settings["replacement_algorithm"]),
 		SwapPath:             settings["swap_path"],
 	}
-	if !strings.EqualFold(cfg.ReplacementAlgorithm, "CLOCK") && !strings.EqualFold(cfg.ReplacementAlgorithm, "CLOCK-M") {
+	if cfg.ReplacementAlgorithm != "CLOCK" && cfg.ReplacementAlgorithm != "CLOCK-M" {
 		return Config{}, fmt.Errorf("invalid replacement_algorithm %q: expected CLOCK or CLOCK-M", cfg.ReplacementAlgorithm)
 	}
 	if err := config.ReadInts(settings, map[string]*int{

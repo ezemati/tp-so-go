@@ -219,7 +219,7 @@ func TestLocalReplacement(t *testing.T) {
 		secondVictim uint32
 	}{
 		{policy: "CLOCK", firstVictim: 0, secondVictim: 2},
-		{policy: "clock-m", firstVictim: 1, secondVictim: 0},
+		{policy: "CLOCK-M", firstVictim: 1, secondVictim: 0},
 	} {
 		t.Run(test.policy, func(t *testing.T) {
 			memory, err := New(t.Context(), Config{

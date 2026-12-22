@@ -1,9 +1,7 @@
 package memoria
 
-import "strings"
-
 func (s *State) selectVictim(proc *process) int {
-	if strings.EqualFold(s.cfg.ReplacementAlgorithm, "CLOCK-M") {
+	if s.cfg.ReplacementAlgorithm == "CLOCK-M" {
 		return s.clockModified(proc)
 	}
 	return s.clock(proc)

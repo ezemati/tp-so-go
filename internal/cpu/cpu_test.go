@@ -170,7 +170,7 @@ func TestTLBReplacement(t *testing.T) {
 		retainedPage uint32
 	}{
 		{policy: "FIFO", evictedPage: 0, retainedPage: 1},
-		{policy: "lru", evictedPage: 1, retainedPage: 0},
+		{policy: "LRU", evictedPage: 1, retainedPage: 0},
 	} {
 		t.Run(test.policy, func(t *testing.T) {
 			cpu := CPU{cfg: Config{TLBEntries: 2, TLBReplacement: test.policy}}
