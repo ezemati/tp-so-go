@@ -17,7 +17,7 @@ type allocationRequested struct {
 
 type suspendRequested struct {
 	pid   api.PID
-	reply chan error
+	reply chan result
 }
 
 type releaseRequested struct {
@@ -55,6 +55,7 @@ func (readRequested) isMemoriaEvent()        {}
 func (writeRequested) isMemoriaEvent()       {}
 
 type result struct {
-	value uint32
-	err   error
+	value         uint32
+	err           error
+	swapTransfers int // the handler waits for these before responding
 }

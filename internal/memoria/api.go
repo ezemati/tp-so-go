@@ -54,9 +54,11 @@ func (m *Memoria) handleSuspend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	event := suspendRequested{pid: pid, reply: make(chan error, 1)}
+	event := suspendRequested{pid: pid, reply: make(chan result, 1)}
 	if m.sendEvent(w, r, event) {
-		writeStatus(w, <-event.reply)
+		res := <-event.reply
+		m.waitSwapDelay(res.swapTransfers)
+		writeStatus(w, res.err)
 	}
 }
 
@@ -78,6 +80,7 @@ func (m *Memoria) handleSecondLevel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
+	m.waitMemoryDelay()
 	event := secondLevelRequested{request: req, reply: make(chan result, 1)}
 	if m.sendEvent(w, r, event) {
 		writeResult(w, <-event.reply)
@@ -90,9 +93,12 @@ func (m *Memoria) handleFrame(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
+	m.waitMemoryDelay()
 	event := frameRequested{request: req, reply: make(chan result, 1)}
 	if m.sendEvent(w, r, event) {
-		writeResult(w, <-event.reply)
+		res := <-event.reply
+		m.waitSwapDelay(res.swapTransfers)
+		writeResult(w, res)
 	}
 }
 
@@ -102,6 +108,7 @@ func (m *Memoria) handleRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
+	m.waitMemoryDelay()
 	event := readRequested{request: req, reply: make(chan result, 1)}
 	if m.sendEvent(w, r, event) {
 		writeResult(w, <-event.reply)
@@ -114,6 +121,7 @@ func (m *Memoria) handleWrite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
+	m.waitMemoryDelay()
 	event := writeRequested{request: req, reply: make(chan error, 1)}
 	if m.sendEvent(w, r, event) {
 		writeStatus(w, <-event.reply)

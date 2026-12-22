@@ -2,6 +2,7 @@ package memoria
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -128,6 +129,17 @@ func allocateTestPages(t *testing.T, memory *Memoria, size uint32) uint32 {
 	return table
 }
 
+// post calls the handler directly, so it works with synctest's fake clock.
+func post(t *testing.T, m *Memoria, path string, body any) {
+	t.Helper()
+	data, _ := json.Marshal(body)
+	response := httptest.NewRecorder()
+	m.Routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(data))))
+	if response.Code >= 300 {
+		t.Errorf("%s: %d %s", path, response.Code, response.Body)
+	}
+}
+
 func TestSwapDelayPerTransfer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, err := New(t.Context(), Config{
@@ -141,9 +153,7 @@ func TestSwapDelayPerTransfer(t *testing.T) {
 		lookup := func(entry uint32, want time.Duration) {
 			t.Helper()
 			start := time.Now()
-			if _, err := m.lookupFrame(api.TableLookup{PID: 1, Table: table, Entry: entry}); err != nil {
-				t.Fatal(err)
-			}
+			post(t, m, "/frame", api.TableLookup{PID: 1, Table: table, Entry: entry})
 			if got := time.Since(start); got != want {
 				t.Fatalf("page %d: swap delay %v, want %v", entry, got, want)
 			}
@@ -155,6 +165,32 @@ func TestSwapDelayPerTransfer(t *testing.T) {
 			t.Fatal(err)
 		}
 		lookup(0, 20*time.Millisecond) // dirty write and page-in
+	})
+}
+
+func TestSwapDelayBlocksOnlyOtherSwaps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, err := New(t.Context(), Config{
+			MemorySizeBytes: 24, PageSizeBytes: 8, EntriesPerTable: 3,
+			FramesPerProcess: 3, SwapPath: t.TempDir(), SwapDelayMS: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := allocateTestPages(t, m, 24)
+		post(t, m, "/frame", api.TableLookup{PID: 1, Table: table, Entry: 0})
+
+		start := time.Now()
+		go post(t, m, "/frame", api.TableLookup{PID: 1, Table: table, Entry: 1})
+		synctest.Wait() // page 1 is now in its swap delay
+		post(t, m, "/read", api.MemoryAccess{PID: 1, Address: 0})
+		if got := time.Since(start); got != 0 {
+			t.Fatalf("resident read waited %v for another request's swap", got)
+		}
+		post(t, m, "/frame", api.TableLookup{PID: 1, Table: table, Entry: 2})
+		if got := time.Since(start); got != 20*time.Millisecond {
+			t.Fatalf("two page faults took %v, want 20ms in sequence", got)
+		}
 	})
 }
 
@@ -194,9 +230,7 @@ func TestSuspendSavesDirtyPagesBeforeFreeingFrames(t *testing.T) {
 		}
 		proc.swap = path
 		start := time.Now()
-		if err := m.suspend(1); err != nil {
-			t.Fatal(err)
-		}
+		post(t, m, "/suspend", 1)
 		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
 			t.Fatalf("two dirty pages took %v", elapsed)
 		}

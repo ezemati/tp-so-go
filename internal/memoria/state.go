@@ -9,17 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/ezemati/tp-so-go/internal/api"
 )
 
 type State struct {
-	cfg         Config
-	ram         []byte
-	frames      []frame
-	processes   map[api.PID]*process
-	lastTableID uint32
+	cfg           Config
+	ram           []byte
+	frames        []frame
+	processes     map[api.PID]*process
+	lastTableID   uint32
+	swapTransfers int // pages read or written by the current event
 }
 
 type frame struct {
@@ -244,7 +244,7 @@ func (s *State) mapPageToFrame(pid api.PID, proc *process, pageNumber, frameInde
 func (s *State) writePageToSwap(file *os.File, processSize, pageNumber int, data []byte) error {
 	offset := pageNumber * s.cfg.PageSizeBytes
 	validBytes := min(s.cfg.PageSizeBytes, processSize-offset)
-	time.Sleep(time.Duration(s.cfg.SwapDelayMS) * time.Millisecond)
+	s.swapTransfers++
 	_, err := file.WriteAt(data[:validBytes], int64(offset))
 	return err
 }
@@ -253,7 +253,7 @@ func (s *State) readPageFromSwap(file *os.File, processSize, pageNumber int) ([]
 	offset := pageNumber * s.cfg.PageSizeBytes
 	validBytes := min(s.cfg.PageSizeBytes, processSize-offset)
 	data := make([]byte, s.cfg.PageSizeBytes)
-	time.Sleep(time.Duration(s.cfg.SwapDelayMS) * time.Millisecond)
+	s.swapTransfers++
 	_, err := file.ReadAt(data[:validBytes], int64(offset))
 	return data, err
 }
